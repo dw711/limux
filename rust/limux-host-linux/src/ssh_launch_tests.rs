@@ -224,6 +224,7 @@ os.execv('/bin/sh', ['/bin/sh'])
             new_pane_first: false,
             persist: true,
             suppress_initial_autostart: false,
+            focus: true,
         },
     )
     .unwrap();

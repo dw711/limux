@@ -92,6 +92,9 @@ limux new-pane --direction right --command claude
 # Start one pane per agent and write an AGENTS.md that explains how they talk
 limux agent-team --agents codex,claude --cwd "$PWD"
 
+# Start Claude Code with a pane for each of its teammates
+limux claude-teams
+
 # Start an agent that sends others off into different folders and follows them
 limux coordinator start "Fix the login bug in ~/src/api and update the docs in ~/src/web"
 

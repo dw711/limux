@@ -182,6 +182,52 @@ impl SplitNode {
         }
     }
 
+    /// How many panes are side by side along `axis`. A split the other way
+    /// counts as one.
+    fn count_along(&self, axis: gtk::Orientation) -> usize {
+        match self {
+            SplitNode::Split {
+                orientation,
+                left,
+                right,
+                ..
+            } if *orientation == axis => left.count_along(axis) + right.count_along(axis),
+            _ => 1,
+        }
+    }
+
+    /// Set the ratios of the splits along `axis` that hold `target`, up to the
+    /// first split the other way, so that their panes get the same size.
+    /// Collects those ratios, innermost first. Returns whether a split further
+    /// out still belongs to them.
+    fn share_evenly(
+        &self,
+        target: &gtk::Widget,
+        axis: gtk::Orientation,
+        ratios: &mut Vec<Rc<RefCell<f64>>>,
+    ) -> bool {
+        match self {
+            SplitNode::Leaf { pane_widget } => pane_widget == target,
+            SplitNode::Split {
+                orientation,
+                ratio,
+                left,
+                right,
+            } => {
+                let connected = left.share_evenly(target, axis, ratios)
+                    || right.share_evenly(target, axis, ratios);
+                if !connected || *orientation != axis {
+                    return false;
+                }
+                let before = left.count_along(axis) as f64;
+                let share = before / self.count_along(axis) as f64;
+                *ratio.borrow_mut() = layout_state::clamp_split_ratio(share);
+                ratios.push(ratio.clone());
+                true
+            }
+        }
+    }
+
     /// Snapshot to the serializable layout format for session persistence.
     pub(crate) fn snapshot(&self, working_directory: Option<&str>) -> LayoutNodeState {
         match self {
@@ -526,6 +572,7 @@ impl SplitTreeContainer {
         orientation: gtk::Orientation,
         new_pane_first: bool,
         ratio: f64,
+        focus: bool,
     ) -> bool {
         if !self.contains(target) || !pane_has_room_to_split(target, orientation) {
             return false;
@@ -533,7 +580,9 @@ impl SplitTreeContainer {
 
         self.save_focus();
         let was_zoomed = self.zoomed_pane.borrow_mut().take().is_some();
-        *self.last_focused.borrow_mut() = Some(new_pane.downgrade());
+        if focus {
+            *self.last_focused.borrow_mut() = Some(new_pane.downgrade());
+        }
 
         let shared_ratio = Rc::new(RefCell::new(layout_state::clamp_split_ratio(ratio)));
         let shared_ratio_for_surgery = shared_ratio.clone();
@@ -623,6 +672,36 @@ impl SplitTreeContainer {
             self.trigger_rebuild();
         }
         swapped
+    }
+
+    /// Give `pane` and the panes stacked with it along `axis` the same size.
+    pub(crate) fn share_evenly(self: &Rc<Self>, pane: &gtk::Widget, axis: gtk::Orientation) {
+        let mut ratios = Vec::new();
+        self.tree.borrow().share_evenly(pane, axis, &mut ratios);
+        let container = Rc::downgrade(self);
+        let pane = pane.downgrade();
+        self.after_pending_rebuild(move || {
+            let (Some(_), Some(pane)) = (container.upgrade(), pane.upgrade()) else {
+                return;
+            };
+            // Outermost first: the size of a split depends on those around it.
+            let splits: Vec<gtk::Paned> =
+                std::iter::successors(pane.parent(), |widget| widget.parent())
+                    .filter_map(|widget| widget.downcast::<gtk::Paned>().ok())
+                    .take_while(|paned| paned.orientation() == axis)
+                    .take(ratios.len())
+                    .collect();
+            for (paned, ratio) in splits.iter().zip(&ratios).rev() {
+                if let Some(control) = split_ratio_control(paned) {
+                    crate::window::apply_ratio_value(
+                        paned,
+                        axis,
+                        *ratio.borrow(),
+                        &control.applying,
+                    );
+                }
+            }
+        });
     }
 
     pub(crate) fn resize_pane(

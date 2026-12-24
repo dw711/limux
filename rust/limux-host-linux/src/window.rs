@@ -6876,6 +6876,7 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                     new_pane_first: resolved.placement.new_pane_first,
                     persist: true,
                     suppress_initial_autostart,
+                    focus: request.focus,
                 },
             );
             let Some(new_pane) = new_pane else {
@@ -6884,6 +6885,10 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                 )));
                 return;
             };
+
+            if request.share_evenly {
+                split_container.share_evenly(&new_pane, resolved.placement.orientation);
+            }
 
             let Some(surface) = pane::active_surface_summary(&new_pane) else {
                 let _ = reply.send(Err(BridgeError::internal(
@@ -7209,6 +7214,7 @@ fn handle_control_command(state: &State, command: ControlCommand) {
             pane_hint,
             browser,
             url,
+            focus,
             reply,
         } => {
             let Some(index) = workspace_index_for_target(&state.borrow(), &target) else {
@@ -7234,12 +7240,16 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                     return;
                 }
                 pane::add_browser_tab_to_pane_with_uri(&pane_widget, url.as_deref());
-            } else {
+            } else if focus {
                 pane::add_terminal_tab_to_pane(&pane_widget);
             }
 
             let workspace_id = state.borrow().workspaces[index].id.clone();
-            let surface_id = pane::active_surface_summary(&pane_widget).map(|s| s.surface_id);
+            let surface_id = if browser || focus {
+                pane::active_surface_summary(&pane_widget).map(|s| s.surface_id)
+            } else {
+                pane::add_terminal_tab_behind(&pane_widget)
+            };
             let _ = reply.send(Ok(serde_json::json!({
                 "workspace_id": workspace_id,
                 "workspace_ref": workspace_ref(&workspace_id),
@@ -8056,6 +8066,7 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                         new_pane_first: false,
                         persist: true,
                         suppress_initial_autostart: true,
+                        focus: true,
                     },
                 ) else {
                     let _ = reply.send(Err(BridgeError::invalid_params(
@@ -8495,6 +8506,7 @@ pub(crate) fn create_pane_for_workspace(
                     new_pane_first: false,
                     persist: true,
                     suppress_initial_autostart: false,
+                    focus: true,
                 },
             );
         }),
@@ -9449,6 +9461,8 @@ struct SplitPaneOptions {
     new_pane_first: bool,
     persist: bool,
     suppress_initial_autostart: bool,
+    /// Whether the new pane gets the keyboard.
+    focus: bool,
 }
 
 fn split_pane(
@@ -9479,6 +9493,9 @@ fn split_pane(
     } else {
         None
     };
+    // A new tab asks for the keyboard; one that is restored does not.
+    let unfocused =
+        (!options.focus && !options.skip_default_tab).then(|| PaneState::fallback(wd.as_deref()));
     let new_pane = create_pane_for_workspace(
         state,
         &shortcuts,
@@ -9486,7 +9503,11 @@ fn split_pane(
         wd.as_deref(),
         autostart_command,
         PaneCreationOptions {
-            initial_state: options.initial_state.as_ref().or(inherited_ssh.as_ref()),
+            initial_state: options
+                .initial_state
+                .as_ref()
+                .or(inherited_ssh.as_ref())
+                .or(unfocused.as_ref()),
             skip_default_tab: options.skip_default_tab || options.inherit_active_directory,
             suppress_initial_autostart: options.suppress_initial_autostart,
             initial_command: None,
@@ -9509,13 +9530,16 @@ fn split_pane(
         orientation,
         options.new_pane_first,
         layout_state::DEFAULT_SPLIT_RATIO,
+        options.focus,
     ) {
         pane::retire_pane(new_pane.upcast_ref());
         return None;
     }
 
     let new_pane_widget: gtk::Widget = new_pane.upcast();
-    if let (Some(source_summary), Some(new_summary)) = (
+    if !options.focus {
+        // The current pane stays the current one.
+    } else if let (Some(source_summary), Some(new_summary)) = (
         pane::active_surface_summary(pane_widget),
         pane::active_surface_summary(&new_pane_widget),
     ) {
@@ -9551,6 +9575,7 @@ fn open_url_in_browser_tab(state: &State, ws_id: &str, pane_widget: &gtk::Widget
                     new_pane_first: false,
                     persist: true,
                     suppress_initial_autostart: false,
+                    focus: true,
                 },
             )
             .is_some()
@@ -9652,6 +9677,7 @@ fn handle_split_with_tab(
             new_pane_first,
             persist: false,
             suppress_initial_autostart: false,
+            focus: true,
         },
     );
     let Some(new_pane) = new_pane else { return };
@@ -9880,6 +9906,7 @@ fn dispatch_browser_command(state: &State, command: ShortcutCommand) -> bool {
                 new_pane_first: false,
                 persist: true,
                 suppress_initial_autostart: false,
+                focus: true,
             },
         )
         .is_some();
@@ -9919,6 +9946,7 @@ fn split_focused_pane(state: &State, orientation: gtk::Orientation) {
                 new_pane_first: false,
                 persist: true,
                 suppress_initial_autostart: false,
+                focus: true,
             },
         );
     }

@@ -571,6 +571,7 @@ fn promoting_a_tab_creates_a_workspace_and_supports_target_groups() {
             new_pane_first: false,
             persist: false,
             suppress_initial_autostart: true,
+            focus: true,
         },
     );
     pump_until(std::time::Duration::from_millis(300), || false);

@@ -258,6 +258,8 @@ fn terminal_font_config_updates_live_and_new_ghostty_surfaces() {
                 pane_type: PaneCreateType::Terminal,
                 command: None,
                 url: None,
+                focus: true,
+                share_evenly: false,
             },
             reply,
         },

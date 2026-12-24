@@ -134,6 +134,9 @@ pub enum BrowserControlAction {
 ///   newly-created surface after creation. The standalone core dispatcher may
 ///   accept the field for compatibility but does not launch a process.
 /// - `url` is an optional browser-only initial URI.
+/// - `focus: false` leaves the keyboard where it is. The default is `true`.
+/// - `share_evenly: true` gives the new pane and the panes in line with it the
+///   same size, instead of half of the source pane.
 ///
 /// Responses keep the existing core/CLI field names: `pane_id`, `pane_ref`,
 /// `surface_id`, and `surface_ref`.
@@ -146,6 +149,8 @@ pub struct CreatePaneRequest {
     pub pane_type: PaneCreateType,
     pub command: Option<String>,
     pub url: Option<String>,
+    pub focus: bool,
+    pub share_evenly: bool,
 }
 
 #[derive(Debug)]
@@ -288,6 +293,8 @@ pub enum ControlCommand {
         pane_hint: Option<String>,
         browser: bool,
         url: Option<String>,
+        /// False opens a terminal tab behind the one in front.
+        focus: bool,
         reply: mpsc::Sender<BridgeResult>,
     },
     /// Close a single surface (tab). The only sub-workspace teardown there is.
@@ -999,6 +1006,16 @@ fn parse_direction_param(
     }
 }
 
+fn bool_param(params: &Map<String, Value>, key: &str, default: bool) -> Result<bool, BridgeError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(BridgeError::invalid_params(format!(
+            "{key} must be a boolean"
+        ))),
+    }
+}
+
 fn parse_create_pane_request(
     params: &Map<String, Value>,
 ) -> Result<CreatePaneRequest, BridgeError> {
@@ -1038,6 +1055,8 @@ fn parse_create_pane_request(
         pane_type,
         command,
         url,
+        focus: bool_param(params, "focus", true)?,
+        share_evenly: bool_param(params, "share_evenly", false)?,
     })
 }
 
@@ -1630,6 +1649,10 @@ fn handle_method(
                 Ok(handle) => handle,
                 Err(error) => return error_response(id, error),
             };
+            let focus = match bool_param(params, "focus", true) {
+                Ok(focus) => focus,
+                Err(error) => return error_response(id, error),
+            };
             let (reply, rx) = mpsc::channel();
             (
                 ControlCommand::CreateSurface {
@@ -1637,6 +1660,7 @@ fn handle_method(
                     pane_hint,
                     browser,
                     url,
+                    focus,
                     reply,
                 },
                 rx,
@@ -2712,6 +2736,48 @@ mod tests {
     }
 
     #[test]
+    fn new_panes_and_tabs_can_leave_the_keyboard_alone() {
+        for (params, expected) in [
+            (json!({}), (true, false)),
+            (json!({"focus": null}), (true, false)),
+            (json!({"focus": false, "share_evenly": true}), (false, true)),
+        ] {
+            let response = dispatch_request(
+                &json!({"method": "pane.create", "params": params}).to_string(),
+                &|command| match command {
+                    ControlCommand::CreatePane { request, reply } => {
+                        assert_eq!((request.focus, request.share_evenly), expected);
+                        reply.send(Ok(json!({}))).unwrap();
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                },
+            );
+            assert_eq!(response.error, None);
+        }
+        let response = dispatch_request(
+            r#"{"method": "surface.create", "params": {"focus": false}}"#,
+            &|command| match command {
+                ControlCommand::CreateSurface { focus, reply, .. } => {
+                    assert!(!focus);
+                    reply.send(Ok(json!({}))).unwrap();
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+        );
+        assert_eq!(response.error, None);
+        for method in ["pane.create", "surface.create"] {
+            let response = dispatch_request(
+                &json!({"method": method, "params": {"focus": "no"}}).to_string(),
+                &|command| panic!("invalid focus reached GTK: {command:?}"),
+            );
+            assert_eq!(
+                response.error.map(|error| error.code),
+                Some(INVALID_PARAMS_CODE)
+            );
+        }
+    }
+
+    #[test]
     fn workspace_set_color_parses_names_and_clears() {
         for (color, expected) in [
             (json!("blue"), Some(WorkspaceColor::Blue)),
@@ -3596,6 +3662,7 @@ mod tests {
                 pane_hint: None,
                 browser: true,
                 url: None,
+                focus: true,
                 reply: tx.clone(),
             }
         ));
@@ -3605,6 +3672,7 @@ mod tests {
                 pane_hint: None,
                 browser: false,
                 url: None,
+                focus: true,
                 reply: tx.clone(),
             }
         ));
@@ -3617,6 +3685,8 @@ mod tests {
                 pane_type: PaneCreateType::Browser,
                 command: None,
                 url: None,
+                focus: true,
+                share_evenly: false,
             },
             reply: tx.clone(),
         }));
@@ -3630,6 +3700,8 @@ mod tests {
                     pane_type: PaneCreateType::Terminal,
                     command: None,
                     url: None,
+                    focus: true,
+                    share_evenly: false,
                 },
                 reply: tx.clone(),
             }

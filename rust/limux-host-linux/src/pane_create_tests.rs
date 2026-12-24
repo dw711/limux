@@ -191,6 +191,8 @@ fn pane_create_replies_once_the_new_pane_can_be_targeted() {
                 pane_type: PaneCreateType::Terminal,
                 command: None,
                 url: None,
+                focus: true,
+                share_evenly: false,
             },
             reply,
         },
@@ -268,6 +270,8 @@ fn pane_swap_and_list_preserve_swapped_leaf_order() {
                 pane_type: PaneCreateType::Terminal,
                 command: None,
                 url: None,
+                focus: true,
+                share_evenly: false,
             },
             reply,
         },
@@ -413,6 +417,8 @@ fn input_starts_a_terminal_that_was_never_shown_or_is_rejected() {
             pane_type: PaneCreateType::Terminal,
             command: None,
             url: None,
+            focus: true,
+            share_evenly: false,
         },
         reply,
     })
@@ -455,5 +461,111 @@ fn input_starts_a_terminal_that_was_never_shown_or_is_rejected() {
     assert_eq!(send_key(&surface, "Enter"), Err(terminal_not_started()));
 
     let window = state.borrow().window.clone();
+    window.close();
+}
+
+// `limux claude-teams` opens teammates while the user types to the lead: the
+// keyboard stays there, and the teammates share their column.
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn panes_opened_without_focus_leave_the_keyboard_and_share_the_space() {
+    let temp = tempfile::tempdir().unwrap();
+    for key in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
+        let path = temp.path().join(key);
+        std::fs::create_dir_all(&path).unwrap();
+        std::env::set_var(key, path);
+    }
+
+    crate::prepare_ghostty_runtime();
+    adw::init().unwrap();
+    crate::terminal::init_ghostty();
+    let app = adw::Application::builder()
+        .application_id("dev.limux.PaneCreateUnfocusedTest")
+        .build();
+    app.register(None::<&gio::Cancellable>).unwrap();
+    build_window(&app);
+    let state = CONTROL_STATE.with(|slot| slot.borrow().as_ref().unwrap().clone());
+    let (root, workspace) = {
+        let state = state.borrow();
+        let workspace = state.active_workspace().unwrap();
+        (workspace.root.clone(), workspace.id.clone())
+    };
+    let window = state.borrow().window.clone();
+    let context = glib::MainContext::default();
+    let wait_until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            if !context.iteration(false) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    };
+    let focused_in = |pane: &gtk::Widget| {
+        gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|focus| focus.is_ancestor(pane))
+    };
+    let pane_of = |id: &str| pane::pane_widget_for_root(&root, id.parse().unwrap()).unwrap();
+
+    let mut lead = None;
+    wait_until("the first pane never got the keyboard", &mut || {
+        lead = pane::pane_summaries_for_root(&root).first().cloned();
+        lead.as_ref()
+            .and_then(|lead| pane::pane_widget_for_root(&root, lead.pane_id))
+            .is_some_and(|pane| {
+                pane.height() > 0 && pane::focus_active_tab_in_pane(&pane) && focused_in(&pane)
+            })
+    });
+    let lead = lead.unwrap().pane_id.to_string();
+
+    let open = |beside: &str, direction, command: &str| {
+        let (reply, rx) = std::sync::mpsc::channel();
+        handle_control_command(
+            &state,
+            ControlCommand::CreatePane {
+                request: crate::control_bridge::CreatePaneRequest {
+                    target: WorkspaceTarget::Handle(workspace.clone()),
+                    source_pane_id: Some(beside.to_string()),
+                    source_surface_id: None,
+                    direction,
+                    pane_type: PaneCreateType::Terminal,
+                    command: Some(command.to_string()),
+                    url: None,
+                    focus: false,
+                    share_evenly: true,
+                },
+                reply,
+            },
+        );
+        let mut response = None;
+        wait_until("pane.create never replied", &mut || {
+            response = rx.try_recv().ok();
+            response.is_some()
+        });
+        let response = response.unwrap().expect("pane.create failed");
+        response["pane_id"].as_str().unwrap().to_string()
+    };
+    let mut mates = vec![open(&lead, BridgePaneCreateDirection::Right, "true")];
+    for _ in 0..2 {
+        let last = mates.last().unwrap().clone();
+        mates.push(open(&last, BridgePaneCreateDirection::Down, "true"));
+    }
+
+    // Anything that would still move the keyboard or the dividers runs first.
+    let settled = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    wait_until("", &mut || std::time::Instant::now() > settled);
+    assert!(focused_in(&pane_of(&lead)), "the keyboard left the lead");
+    let current = state
+        .borrow()
+        .current_pane_by_workspace
+        .get(&workspace)
+        .copied();
+    assert!(
+        current.is_none_or(|current| current.to_string() == lead),
+        "the current pane changed to {current:?}"
+    );
+    let heights: Vec<i32> = mates.iter().map(|mate| pane_of(mate).height()).collect();
+    let spread = heights.iter().max().unwrap() - heights.iter().min().unwrap();
+    assert!(spread <= 3, "uneven heights {heights:?}");
+
     window.close();
 }

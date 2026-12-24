@@ -50,6 +50,7 @@ rg -n "PaneCallbacks \{"                           rust/limux-host-linux/src/win
 | New agent in `agent-team` | `agent_launch_command` in `rust/limux-cli/src/main.rs` |
 | Generated AGENTS.md template | `build_agents_md` in `rust/limux-cli/src/main.rs` |
 | `limux coordinator` (workers in other folders) | `rust/limux-cli/src/coordinator/` (`mod.rs` commands, `store.rs` states, `worktree.rs`, `briefing.rs` prompts) |
+| `limux claude-teams` (panes for Claude Code's agent teams) | `rust/limux-cli/src/claude_teams.rs` |
 | New CLI subcommand | dispatch match in `rust/limux-cli/src/main.rs` |
 | Canonical RPC method registry | `rust/limux-protocol/src/methods.rs` (`CORE_COMMAND_NAMES`, `GTK_BRIDGE_COMMAND_NAMES`, `wire_aliases`, `cli_subcommands`) |
 | GUI bridge routing | `rust/limux-host-linux/src/control_bridge.rs` |

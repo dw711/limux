@@ -111,6 +111,7 @@ fn split_options() -> SplitPaneOptions {
         new_pane_first: false,
         persist: false,
         suppress_initial_autostart: false,
+        focus: true,
     }
 }
 

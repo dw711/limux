@@ -149,6 +149,19 @@ limux send-key --surface "<peer-surface-id>" Enter
 limux --json agent-team --dry-run   # see agents_md_preview
 ```
 
+## Claude Code agent teams
+
+[Agent teams](https://code.claude.com/docs/en/agent-teams) are Claude Code's own way to work with several sessions. Claude Code shows each teammate in a pane only inside tmux. In a Limux terminal you can have the same without tmux:
+
+```bash
+limux claude-teams                       # takes the same arguments as claude
+limux claude-teams --model opus "Review this branch with three teammates"
+```
+
+Teammates share a column to the right of the lead, and the keyboard stays with the lead. When the column is full, the next teammate opens in a tab. Click a pane to talk to its teammate. A pane closes when its teammate ends, and stays open if it failed.
+
+`limux claude-teams` turns on Claude Code's experimental agent teams for this one session. For the lead and what it runs, `tmux` is then a small command that turns Claude Code's requests into Limux panes and passes the others to the real tmux.
+
 ## Agents on a remote host
 
 Agents in an SSH workspace can raise notifications on your local machine. See [Remote agent notifications](ssh.md#remote-agent-notifications-and-helper-installation).

@@ -17,6 +17,7 @@ use tokio::net::UnixStream;
 
 mod agent_hooks;
 mod agent_team_file;
+mod claude_teams;
 mod command_args;
 mod coordinator;
 mod session_snapshot;
@@ -374,6 +375,9 @@ Agent integrations:
       XML protocol so peers can talk via
       `limux send --surface <peer-surface-id> <envelope>`, then
       `limux send-key --surface <peer-surface-id> Enter`.
+  claude-teams [<claude argument>]...
+      Starts Claude Code with agent teams on, and opens each teammate in a pane
+      of its own. Needs no tmux. Run it in a Limux terminal.
   coordinator <subcommand> ...
       Sends agents off into different folders, each in a workspace of its own.
       start [--agent <name>] [--agent-arg <arg>]... [--cwd <path>] [--task-file <path|->] [--dry-run] [<task>]
@@ -5598,6 +5602,22 @@ async fn main() -> Result<()> {
     let socket = resolve_socket_path(opts.socket.clone(), opts.socket_mode);
 
     let mut client = Client::new(socket);
+    if let Some((command, args)) = opts.command_args.split_first() {
+        let ended = match command.as_str() {
+            "claude-teams" if !matches!(args, [only] if only == "--help") => {
+                Some(claude_teams::start(args))
+            }
+            claude_teams::TMUX_COMMAND => Some(claude_teams::tmux(&mut client, args).await),
+            _ => None,
+        };
+        if let Some(Err(error)) = &ended {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        if ended.is_some() {
+            return Ok(());
+        }
+    }
     let output = execute_command(&mut client, &opts).await;
 
     match output {

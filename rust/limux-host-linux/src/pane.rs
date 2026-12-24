@@ -3049,6 +3049,16 @@ pub fn add_terminal_tab_to_pane(pane_widget: &gtk::Widget) {
     }
 }
 
+/// Add a terminal tab without showing it. Returns its surface id.
+pub fn add_terminal_tab_behind(pane_widget: &gtk::Widget) -> Option<String> {
+    let internals = find_pane_internals(pane_widget)?;
+    let directory = active_tab_working_directory(pane_widget)
+        .or_else(|| internals.working_directory.borrow().clone());
+    add_terminal_tab_inner(&internals, directory.as_deref(), None, false);
+    let tab_id = internals.tab_state.borrow().tabs.last()?.id.clone();
+    Some(format!("{}:{tab_id}", internals.pane_id))
+}
+
 pub fn add_terminal_tab_to_pane_in_directory(pane_widget: &gtk::Widget, directory: Option<&str>) {
     if let Some(internals) = find_pane_internals(pane_widget) {
         add_terminal_tab_inner(&internals, directory, None, true);
