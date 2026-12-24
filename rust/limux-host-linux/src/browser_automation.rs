@@ -265,10 +265,11 @@ mod live {
     use super::*;
 
     const PAGE_SCRIPT: &str = include_str!("browser_automation/page.js");
+    const BLANK: &str = "about:blank";
     const SCRIPT_WORLD: &str = "limux-automation";
     const CONSOLE_SCRIPT: &str = include_str!("browser_automation/console.js");
     const CONSOLE_HANDLER: &str = "limuxConsole";
-    /// Older messages are dropped beyond this many.
+    /// Older messages are dropped beyond this many of each kind.
     const MAX_LOG_ENTRIES: usize = 500;
     const MAX_LOG_TEXT: usize = 4000;
 
@@ -278,12 +279,33 @@ mod live {
     /// Time for a dialog that was open already to be found answered.
     const DIALOG_GRACE: Duration = Duration::from_secs(1);
 
+    /// The most element references one operation gives out: one for each line
+    /// of a snapshot.
+    const MAX_NEW_REFS: u64 = 2000;
+
+    thread_local! {
+        /// The number of the next element reference. All tabs share it, so a
+        /// reference never names an element of another tab or a later page.
+        static NEXT_REF: Cell<u64> = const { Cell::new(1) };
+    }
+
+    /// Numbers set aside for one operation. Another tab can run one meanwhile.
+    fn reserve_refs() -> u64 {
+        let first = NEXT_REF.get();
+        NEXT_REF.set(first + MAX_NEW_REFS);
+        first
+    }
+
+    /// Give back what the operation did not use, unless later numbers are out.
+    fn return_refs(first: u64, next: u64) {
+        if NEXT_REF.get() == first + MAX_NEW_REFS && next >= first {
+            NEXT_REF.set(next);
+        }
+    }
+
     /// What automation remembers about one browser tab.
     #[derive(Clone)]
     pub struct PageAutomation {
-        /// The number of the next element reference. It goes on across pages,
-        /// so a reference never names an element of a later page.
-        next_ref: Rc<Cell<u64>>,
         /// A dialog the page waits on, until a script runs again.
         dialog: Rc<RefCell<Option<String>>>,
         /// Why the page that was asked for is not there.
@@ -291,9 +313,32 @@ mod live {
         /// The address whose error page WebKit is about to show. It counts as
         /// one more load of that address.
         error_page: Rc<RefCell<Option<String>>>,
+        /// The address asked for last, until its page arrives.
+        requested: Rc<RefCell<Option<String>>>,
         /// Console messages and errors, oldest first. `None` until the tab is
         /// first used through the control socket.
-        log: Rc<RefCell<Option<VecDeque<LogEntry>>>>,
+        log: Rc<RefCell<Option<Log>>>,
+    }
+
+    /// Kept apart, so that a chatty page does not push its errors out.
+    #[derive(Default)]
+    struct Log {
+        console: VecDeque<LogEntry>,
+        errors: VecDeque<LogEntry>,
+    }
+
+    impl Log {
+        fn push(&mut self, entry: LogEntry) {
+            let list = if entry.uncaught {
+                &mut self.errors
+            } else {
+                &mut self.console
+            };
+            if list.len() == MAX_LOG_ENTRIES {
+                list.pop_front();
+            }
+            list.push_back(entry);
+        }
     }
 
     struct LogEntry {
@@ -362,29 +407,63 @@ mod live {
                     false
                 }
             });
+            let requested = Rc::new(RefCell::new(None));
+            let started = RefCell::new(None);
             webview.connect_load_changed({
                 let dialog = dialog.clone();
                 let load_error = load_error.clone();
                 let error_page = error_page.clone();
+                let requested = requested.clone();
                 move |webview, event| {
+                    let uri = WebViewExt::uri(webview);
                     let expected = match event {
-                        webkit6::LoadEvent::Started => error_page.borrow().clone(),
-                        webkit6::LoadEvent::Committed => error_page.take(),
+                        webkit6::LoadEvent::Started => {
+                            started.replace(uri.clone());
+                            error_page.borrow().clone()
+                        }
+                        webkit6::LoadEvent::Committed => {
+                            requested.take();
+                            let started = started.take().filter(|started| started != BLANK);
+                            if let (Some(started), Some(BLANK)) = (started, uri.as_deref()) {
+                                // WebKit has no other sign of this.
+                                load_error.replace(Some(format!(
+                                    "could not load {started}: the browser blocks this address \
+                                     or its port"
+                                )));
+                                return;
+                            }
+                            error_page.take()
+                        }
                         _ => return,
                     };
-                    let uri = WebViewExt::uri(webview);
                     if expected.is_none() || expected.as_deref() != uri.as_deref() {
                         dialog.take();
                         load_error.take();
                     }
                 }
             });
+            // A script that never ends also keeps the next page from loading.
+            webview.connect_is_web_process_responsive_notify({
+                let requested = requested.clone();
+                move |webview| {
+                    if webview.is_web_process_responsive() {
+                        return;
+                    }
+                    // Once only: a slow machine may need longer to start the
+                    // new process.
+                    let waiting: Option<String> = requested.take();
+                    if let Some(url) = waiting {
+                        webview.terminate_web_process();
+                        webview.load_uri(&url);
+                    }
+                }
+            });
 
             Self {
-                next_ref: Rc::new(Cell::new(1)),
                 dialog,
                 load_error,
                 error_page,
+                requested,
                 log: Rc::default(),
             }
         }
@@ -398,7 +477,7 @@ mod live {
             let Some(content) = webview.user_content_manager() else {
                 return;
             };
-            self.log.replace(Some(VecDeque::new()));
+            self.log.replace(Some(Log::default()));
             content.connect_script_message_received(Some(CONSOLE_HANDLER), {
                 let log = Rc::downgrade(&self.log);
                 move |_, message| {
@@ -408,10 +487,7 @@ mod live {
                         return;
                     };
                     if let Some(log) = log.borrow_mut().as_mut() {
-                        if log.len() == MAX_LOG_ENTRIES {
-                            log.pop_front();
-                        }
-                        log.push_back(entry);
+                        log.push(entry);
                     };
                 }
             });
@@ -435,25 +511,30 @@ mod live {
 
         fn read_log(&self, request: LogRequest) -> Value {
             let mut log = self.log.borrow_mut();
-            let log = log.get_or_insert_with(VecDeque::new);
-            if request == LogRequest::Clear {
-                log.clear();
-                return json!({ "ok": true });
-            }
-            let uncaught = request == LogRequest::Errors;
-            let entries: Vec<_> = log
+            let log = log.get_or_insert_with(Log::default);
+            let (name, list) = match request {
+                LogRequest::Console => ("entries", &log.console),
+                LogRequest::Errors => ("errors", &log.errors),
+                LogRequest::Clear => {
+                    *log = Log::default();
+                    return json!({ "ok": true });
+                }
+            };
+            let entries: Vec<_> = list
                 .iter()
-                .filter(|entry| entry.uncaught == uncaught)
                 .map(|entry| json!({"level": entry.level, "text": entry.text, "url": entry.url}))
                 .collect();
-            let name = if uncaught { "errors" } else { "entries" };
             json!({ "count": entries.len(), name: entries })
         }
 
-        /// The caller is about to load another page.
-        pub fn navigating(&self) {
+        /// The caller is about to load `url`.
+        pub fn navigating(&self, webview: &webkit6::WebView, url: &str) {
             self.load_error.take();
             self.error_page.take();
+            if !webview.is_web_process_responsive() {
+                webview.terminate_web_process();
+            }
+            self.requested.replace(Some(url.to_string()));
         }
     }
 
@@ -570,7 +651,11 @@ mod live {
                 self.check_loaded()?;
                 let last_try = Instant::now() >= deadline;
                 match self.call(&open(webview)?, name, params, !last_try).await? {
-                    Outcome::Done(value) => return Ok(value),
+                    Outcome::Done(value) => {
+                        // The load can have failed in the meantime.
+                        self.check_loaded()?;
+                        return Ok(value);
+                    }
                     Outcome::Loading if last_try => {
                         return Err(BridgeError::timeout("the page is still loading"));
                     }
@@ -608,6 +693,7 @@ mod live {
                 };
                 drop(page);
                 if met {
+                    self.check_loaded()?;
                     let waited = started.elapsed().as_millis() as u64;
                     return Ok(json!({ "ok": true, "waited_ms": waited }));
                 }
@@ -634,10 +720,12 @@ mod live {
                 .is_loading()
                 .then(|| WebViewExt::uri(webview))
                 .flatten();
+            let gives_refs = name == "snapshot" || name.starts_with("find.");
+            let first_ref = gives_refs.then(reserve_refs);
             let request = json!({
                 "op": name,
                 "params": params,
-                "next_ref": self.next_ref.get(),
+                "next_ref": first_ref,
                 "expected_url": expected.as_deref(),
                 "parsed": parsed,
             });
@@ -660,8 +748,8 @@ mod live {
             self.dialog.take();
             let mut reply: Value = serde_json::from_str(&reply)
                 .map_err(|error| BridgeError::internal(format!("unreadable reply: {error}")))?;
-            if let Some(next_ref) = reply["next_ref"].as_u64() {
-                self.next_ref.set(next_ref.max(self.next_ref.get()));
+            if let Some(first) = first_ref {
+                return_refs(first, reply["next_ref"].as_u64().unwrap_or(first));
             }
             if reply["loading"] == true {
                 return Ok(Outcome::Loading);
@@ -833,6 +921,27 @@ mod tests {
 
         use super::*;
 
+        extern "C" {
+            fn on_exit(
+                function: extern "C" fn(libc::c_int, *mut libc::c_void),
+                argument: *mut libc::c_void,
+            ) -> libc::c_int;
+        }
+
+        extern "C" fn leave(status: libc::c_int, _: *mut libc::c_void) {
+            // SAFETY: `_exit` ends the process and can be called anywhere.
+            unsafe { libc::_exit(status) }
+        }
+
+        /// WebKit aborts when it is torn down on another thread than the one
+        /// it ran on, and here that is the thread of the test, not the main
+        /// one. Handlers run last to first, so this one ends the process, with
+        /// the status it has, before WebKit's.
+        fn leave_without_teardown() {
+            // SAFETY: `leave` matches the signature and ignores its argument.
+            assert_eq!(unsafe { on_exit(leave, std::ptr::null_mut()) }, 0);
+        }
+
         struct Page {
             webview: webkit6::WebView,
             automation: PageAutomation,
@@ -863,6 +972,11 @@ mod tests {
                 page
             }
 
+            fn go(&self, url: &str) {
+                self.automation.navigating(&self.webview, url);
+                self.webview.load_uri(url);
+            }
+
             /// Let WebKit finish on the running loop. What it still has queued
             /// when the test's thread ends can block that thread for good.
             fn close(self) {
@@ -877,10 +991,12 @@ mod tests {
                     glib::MainContext::default().iteration(false);
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                leave_without_teardown();
             }
 
             fn load(&self, html: &str) {
-                self.automation.navigating();
+                self.automation
+                    .navigating(&self.webview, "https://limux.test/");
                 self.webview.load_html(html, Some("https://limux.test/"));
             }
 
@@ -921,6 +1037,7 @@ mod tests {
               <label>Code <input id="code" type="password" value="hidden-code"></label>
               <select id="size"><option value="s">Small</option><option value="l">Large</option></select>
               <label><input id="gift" type="checkbox">Gift</label>
+              <input name="localName" type="hidden"><input name="getAttribute" type="hidden">
               <button>Send</button> <button type="button" id="off" disabled>Off</button>
             </form>
             <p id="log"></p>
@@ -950,12 +1067,12 @@ mod tests {
             page.ok("browser.fill", json!({"selector": "#who", "text": "Ad"}));
             page.ok(
                 "browser.type",
-                json!({"selector": "#who", "text": "a \"'<é"}),
+                json!({"selector": "#who", "text": "a \"'<é😀"}),
             );
             let value = page.ok("browser.get.value", json!({"selector": "#who"}));
-            assert_eq!(value["value"], "Ada \"'<é");
+            assert_eq!(value["value"], "Ada \"'<é😀");
             let typed = page.ok("browser.eval", json!({"script": "typed.length"}));
-            assert_eq!(typed["value"], 7, "one input event per change");
+            assert_eq!(typed["value"], 8, "one input event per change");
 
             page.ok(
                 "browser.select",
@@ -967,7 +1084,7 @@ mod tests {
             assert_eq!(checked["value"], true);
             page.ok("browser.press", json!({"selector": "#who", "key": "Enter"}));
             let log = page.ok("browser.get.text", json!({"selector": "#log"}));
-            assert_eq!(log["text"], "sent Ada \"'<é");
+            assert_eq!(log["text"], "sent Ada \"'<é😀");
 
             let framed = page.ok(
                 "browser.find.role",
@@ -1014,8 +1131,18 @@ mod tests {
             assert!(page
                 .run("browser.click", json!({"selector": first}))
                 .is_err());
-            let second = page.ok("browser.find.role", find)["element_ref"].clone();
+            let second = page.ok("browser.find.role", find.clone())["element_ref"].clone();
             assert_ne!(first, second);
+
+            // Another tab must not take a reference for one of its own.
+            let other = Page::open("<button>Other</button>");
+            let third = other.ok("browser.find.role", find)["element_ref"].clone();
+            assert!(![first, second.clone()].contains(&third));
+            assert!(other
+                .run("browser.click", json!({"selector": second}))
+                .is_err());
+            page.ok("browser.click", json!({"selector": second}));
+            other.close();
             page.close();
         }
 
@@ -1033,16 +1160,73 @@ mod tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
             drop(listener);
-            page.webview.load_uri(&url);
-            for method in ["browser.wait", "browser.snapshot"] {
-                let error = format!("{:?}", page.run(method, json!({})).unwrap_err());
-                assert!(error.contains(&format!("could not load {url}")), "{error}");
+            // Browsers refuse to open the second port at all.
+            for url in [url.as_str(), "http://127.0.0.1:1/"] {
+                page.go(url);
+                for method in ["browser.wait", "browser.snapshot"] {
+                    let error = format!("{:?}", page.run(method, json!({})).unwrap_err());
+                    assert!(error.contains(&format!("could not load {url}")), "{error}");
+                }
             }
             page.load("<title>Two</title>");
             page.ok(
                 "browser.wait",
                 json!({"function": "document.title === 'Two'"}),
             );
+            page.close();
+        }
+
+        #[test]
+        #[ignore = "requires a graphical display"]
+        fn a_click_reaches_only_what_the_user_could_click() {
+            let page = Page::open(
+                "<style>#cover { position: fixed; inset: 0 }</style>\
+                 <button id=under onclick='clicked = 1'>Under</button>\
+                 <label><input id=box type=checkbox style='opacity: 0'><b>Box</b></label>\
+                 <p style='width: 9em'><a id=wrapped href='#there' onclick='event.preventDefault()'>\
+                 A link that takes more than one line to read</a></p>\
+                 <iframe id=frame srcdoc='<button>Framed</button>'></iframe>\
+                 <div id=cover>Accept cookies</div>",
+            );
+            page.ok("browser.wait", json!({"load_state": "complete"}));
+            let framed = json!({"role": "button", "name": "Framed"});
+            let framed = page.ok("browser.find.role", framed)["element_ref"].clone();
+            for selector in [&json!("#under"), &framed] {
+                let error = page.run("browser.click", json!({ "selector": selector }));
+                let error = format!("{:?}", error.unwrap_err());
+                assert!(error.contains("Accept cookies"), "{error}");
+            }
+            let clicked = json!({"script": "typeof clicked"});
+            assert_eq!(page.ok("browser.eval", clicked)["value"], "undefined");
+
+            page.ok("browser.eval", json!({"script": "cover.remove()"}));
+            for selector in [&json!("#under"), &json!("#wrapped"), &framed] {
+                page.ok("browser.click", json!({ "selector": selector }));
+            }
+            page.ok("browser.check", json!({"selector": "#box"}));
+
+            page.ok("browser.eval", json!({"script": "frame.remove()"}));
+            let gone = page.run("browser.click", json!({ "selector": framed }));
+            let gone = format!("{:?}", gone.unwrap_err());
+            assert!(gone.contains("take a new snapshot"), "{gone}");
+            page.close();
+        }
+
+        #[test]
+        #[ignore = "requires a graphical display"]
+        fn a_script_that_never_ends_does_not_stop_the_next_page() {
+            let page = Page::open("<title>One</title>");
+            page.ok("browser.wait", json!({"load_state": "complete"}));
+            page.webview.evaluate_javascript(
+                "for (;;) {}",
+                None,
+                None,
+                None::<&gtk::gio::Cancellable>,
+                |_| {},
+            );
+            page.go("data:text/html,<title>Two</title>");
+            let two = json!({"function": "document.title === 'Two'", "timeout_ms": 25000});
+            page.ok("browser.wait", two);
             page.close();
         }
 
@@ -1078,6 +1262,25 @@ mod tests {
             let entries = page.ok("browser.console.list", json!({}))["entries"].clone();
             assert_eq!(entries[0]["text"], "later");
             assert_eq!(entries.as_array().map(Vec::len), Some(1));
+
+            // Values that cannot be read, and more lines than are kept.
+            let script = "setTimeout(() => lost(), 0); const loop = {a: 1}; loop.self = loop;\
+                 const bad = new Error(); \
+                 Object.defineProperty(bad, 'name', {get() { throw 1 }});\
+                 for (let i = 0; i < 600; i++) console.log(i);\
+                 console.log(bad); console.log(loop); 'ran'";
+            let ran = page.ok("browser.eval", json!({ "script": script }));
+            assert_eq!(ran["value"], "ran");
+            page.ok(
+                "browser.eval",
+                json!({"script": "new Promise(r => setTimeout(r, 50))"}),
+            );
+            let entries = page.ok("browser.console.list", json!({}))["entries"].clone();
+            assert_eq!(entries.as_array().map(Vec::len), Some(500));
+            assert_eq!(entries[498]["text"], "[unreadable]");
+            assert_eq!(entries[499]["text"], "{\"a\":1,\"self\":\"[circular]\"}");
+            let errors = page.ok("browser.errors.list", json!({}))["errors"].to_string();
+            assert!(errors.contains("lost"), "{errors}");
             page.close();
         }
 

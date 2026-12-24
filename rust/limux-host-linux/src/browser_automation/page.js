@@ -8,22 +8,17 @@
 
 const { op, params, next_ref: nextRef, expected_url: expectedUrl, parsed } = JSON.parse(request);
 
-if ((expectedUrl && document.URL !== expectedUrl) || (parsed && document.readyState === 'loading')) {
-  return JSON.stringify({ loading: true });
-}
-
 const MAX_SNAPSHOT_LINES = 2000;
 const MAX_NAME = 200;
 const MAX_TEXT = 1000;
 
 const refs = (globalThis.limuxRefs ??= {
-  next: 1,
   byElement: new Map(),
   byRef: new Map(),
 });
-// Numbers go on where the previous page stopped, so a reference from an older
-// page is reported as gone instead of naming a different element.
-refs.next = Math.max(refs.next, nextRef);
+// Limux hands out the numbers for all tabs, so a reference to another tab or an
+// older page is reported as gone instead of naming a different element.
+let nextNumber = nextRef;
 
 class Failure extends Error {
   constructor(kind, message) {
@@ -36,23 +31,62 @@ const notFound = (message) => new Failure('not_found', message);
 
 // ---------------------------------------------------------------- elements
 
-const tagOf = (element) => (element.localName || '').toLowerCase();
+// A form and a document show their named controls as properties, before their
+// own ones: a field called "localName" hides the form's `localName`. This reads
+// such a node through its prototype. Use it for every property of a node that
+// can be a form or a document.
+const getter = (type, name) => Object.getOwnPropertyDescriptor(type.prototype, name).get;
+const nodeTypeOf = getter(Node, 'nodeType');
+const localNameOf = getter(Element, 'localName');
+const views = new WeakMap();
+function of(node) {
+  if (!node) {
+    return node;
+  }
+  const kind = nodeTypeOf.call(node);
+  if (kind !== Node.DOCUMENT_NODE &&
+      (kind !== Node.ELEMENT_NODE || localNameOf.call(node) !== 'form')) {
+    return node;
+  }
+  let view = views.get(node);
+  if (!view) {
+    const prototype = Object.getPrototypeOf(node);
+    view = new Proxy({}, {
+      get: (_, name) => {
+        const found = Reflect.get(prototype, name, node);
+        return typeof found === 'function' ? found.bind(node) : found;
+      },
+      set: (_, name, value) => Reflect.set(prototype, name, value, node),
+    });
+    views.set(node, view);
+  }
+  return view;
+}
+
+if ((expectedUrl && of(document).URL !== expectedUrl) || (parsed && of(document).readyState === 'loading')) {
+  return JSON.stringify({ loading: true });
+}
+
+const tagOf = (element) => localNameOf.call(element).toLowerCase();
+const viewOf = (element) => of(of(element).ownerDocument).defaultView;
+// A frame that was removed or loaded another page has no window any more.
+const isAttached = (element) => of(element).isConnected && Boolean(viewOf(element));
 const inputType = (element) =>
-  tagOf(element) === 'input' ? (element.type || 'text').toLowerCase() : '';
+  tagOf(element) === 'input' ? (of(element).type || 'text').toLowerCase() : '';
 const squash = (text) => (text || '').replace(/\s+/g, ' ').trim();
 const clip = (text, length) => (text.length > length ? `${text.slice(0, length)}…` : text);
 
 // Same-origin frames and open shadow trees belong to the page a user sees.
 function childRoots(element) {
   const roots = [];
-  if (element.shadowRoot) {
-    roots.push(element.shadowRoot);
+  if (of(element).shadowRoot) {
+    roots.push(of(element).shadowRoot);
   }
   const tag = tagOf(element);
   if (tag === 'iframe' || tag === 'frame') {
     try {
-      if (element.contentDocument?.documentElement) {
-        roots.push(element.contentDocument);
+      if (of(of(element).contentDocument)?.documentElement) {
+        roots.push(of(element).contentDocument);
       }
     } catch {
       // A frame from another origin.
@@ -65,7 +99,7 @@ function queryAll(selector) {
   const found = [];
   const visit = (root) => {
     found.push(...root.querySelectorAll(selector));
-    for (const element of root.querySelectorAll('*')) {
+    for (const element of of(root).querySelectorAll('*')) {
       childRoots(element).forEach(visit);
     }
   };
@@ -83,7 +117,7 @@ function queryAll(selector) {
 function refFor(element) {
   let ref = refs.byElement.get(element);
   if (!ref) {
-    ref = `e${refs.next++}`;
+    ref = `e${nextNumber++}`;
     refs.byElement.set(element, ref);
     refs.byRef.set(ref, element);
   }
@@ -92,7 +126,7 @@ function refFor(element) {
 
 function forgetRemoved() {
   for (const [ref, element] of refs.byRef) {
-    if (!element.isConnected) {
+    if (!isAttached(element)) {
       refs.byRef.delete(ref);
       refs.byElement.delete(element);
     }
@@ -103,8 +137,8 @@ function find(selector) {
   const ref = /^@?(e\d+)$/.exec(selector)?.[1];
   if (ref) {
     const element = refs.byRef.get(ref);
-    if (!element?.isConnected) {
-      throw notFound(`${selector} is no longer on the page; take a new snapshot`);
+    if (!element || !isAttached(element)) {
+      throw notFound(`${selector} is not on this page, or no longer; take a new snapshot`);
     }
     return element;
   }
@@ -120,17 +154,17 @@ function target() {
 }
 
 function activeElement() {
-  let active = document.activeElement;
+  let active = of(document).activeElement;
   for (;;) {
-    const inner = active && childRoots(active)[0]?.activeElement;
+    const inner = active && of(childRoots(active)[0])?.activeElement;
     if (!inner) {
-      return active || document.body;
+      return active || of(document).body;
     }
     active = inner;
   }
 }
 
-const styleOf = (element) => element.ownerDocument.defaultView.getComputedStyle(element);
+const styleOf = (element) => viewOf(element).getComputedStyle(element);
 
 function isVisible(element) {
   const style = styleOf(element);
@@ -138,21 +172,21 @@ function isVisible(element) {
     return false;
   }
   if (style.display === 'contents') {
-    return [...element.childNodes].some((node) =>
-      node.nodeType === Node.ELEMENT_NODE ? isVisible(node) : squash(node.nodeValue));
+    return [...of(element).childNodes].some((node) =>
+      of(node).nodeType === Node.ELEMENT_NODE ? isVisible(node) : squash(of(node).nodeValue));
   }
-  const box = element.getBoundingClientRect();
+  const box = of(element).getBoundingClientRect();
   return box.width > 0 && box.height > 0;
 }
 
 const isEnabled = (element) =>
-  !element.matches(':disabled') && !element.closest('[aria-disabled="true"]');
+  !of(element).matches(':disabled') && !of(element).closest('[aria-disabled="true"]');
 
 function isChecked(element) {
   if (['checkbox', 'radio'].includes(inputType(element))) {
-    return element.checked;
+    return of(element).checked;
   }
-  return element.getAttribute('aria-checked') === 'true';
+  return of(element).getAttribute('aria-checked') === 'true';
 }
 
 // ----------------------------------------------------- roles, names, values
@@ -231,52 +265,52 @@ const NAMED_BY_CONTENT = new Set([
 ]);
 
 function roleOf(element) {
-  const explicit = squash(element.getAttribute('role')).split(' ')[0].toLowerCase();
+  const explicit = squash(of(element).getAttribute('role')).split(' ')[0].toLowerCase();
   if (explicit && explicit !== 'none' && explicit !== 'presentation') {
     return explicit;
   }
   const tag = tagOf(element);
   if (tag === 'a') {
-    return element.hasAttribute('href') ? 'link' : '';
+    return of(element).hasAttribute('href') ? 'link' : '';
   }
   if (tag === 'input') {
     return inputType(element) === 'hidden' ? '' : INPUT_ROLES[inputType(element)] || 'textbox';
   }
   if (tag === 'select') {
-    return element.multiple || element.size > 1 ? 'listbox' : 'combobox';
+    return of(element).multiple || of(element).size > 1 ? 'listbox' : 'combobox';
   }
   if (tag === 'img') {
-    return element.getAttribute('alt') === '' ? '' : 'img';
+    return of(element).getAttribute('alt') === '' ? '' : 'img';
   }
-  if (element.isContentEditable && !element.parentElement?.isContentEditable) {
+  if (of(element).isContentEditable && !of(of(element).parentElement)?.isContentEditable) {
     return 'textbox';
   }
   return TAG_ROLES[tag] || '';
 }
 
 function labelText(element) {
-  const ids = squash(element.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
+  const ids = squash(of(element).getAttribute('aria-labelledby')).split(' ').filter(Boolean);
   const labelled = ids
-    .map((id) => element.getRootNode().getElementById?.(id)?.textContent)
+    .map((id) => of(of(of(element).getRootNode()).getElementById?.(id))?.textContent)
     .filter(Boolean);
   if (labelled.length) {
     return squash(labelled.join(' '));
   }
-  const label = squash(element.getAttribute('aria-label'));
+  const label = squash(of(element).getAttribute('aria-label'));
   if (label) {
     return label;
   }
-  return squash([...(element.labels || [])].map((node) => node.innerText).join(' '));
+  return squash([...(of(element).labels || [])].map((node) => of(node).innerText).join(' '));
 }
 
 function contentText(element) {
-  const text = squash(element.innerText ?? element.textContent);
+  const text = squash(of(element).innerText ?? of(element).textContent);
   if (text) {
     return text;
   }
-  const image = element.querySelector('img[alt], svg title, [aria-label]');
+  const image = of(element).querySelector('img[alt], svg title, [aria-label]');
   return squash(
-    image && (image.getAttribute('alt') || image.getAttribute('aria-label') || image.textContent),
+    image && (of(image).getAttribute('alt') || of(image).getAttribute('aria-label') || of(image).textContent),
   );
 }
 
@@ -286,24 +320,24 @@ function nameOf(element, role = roleOf(element)) {
     return label;
   }
   if (['submit', 'reset', 'button'].includes(inputType(element))) {
-    return element.value || (inputType(element) === 'button' ? '' : inputType(element));
+    return of(element).value || (inputType(element) === 'button' ? '' : inputType(element));
   }
   return (
-    squash(element.getAttribute('alt')) ||
+    squash(of(element).getAttribute('alt')) ||
     (NAMED_BY_CONTENT.has(role) || tagOf(element) === 'summary' ? contentText(element) : '') ||
-    squash(element.getAttribute('title')) ||
-    squash(element.getAttribute('placeholder'))
+    squash(of(element).getAttribute('title')) ||
+    squash(of(element).getAttribute('placeholder'))
   );
 }
 
 function valueOf(element) {
   if (tagOf(element) === 'select') {
-    return [...element.selectedOptions].map((option) => squash(option.label)).join(', ');
+    return [...of(element).selectedOptions].map((option) => squash(option.label)).join(', ');
   }
   if (['input', 'textarea'].includes(tagOf(element))) {
-    return element.value;
+    return of(element).value;
   }
-  return element.isContentEditable ? element.innerText : '';
+  return of(element).isContentEditable ? of(element).innerText : '';
 }
 
 // ---------------------------------------------------------------- snapshot
@@ -312,15 +346,15 @@ const CONTROLS = 'a[href], button, input, select, textarea, img, iframe, [role],
 
 // A paragraph, list item or cell that holds text and inline markup only.
 function plainText(element) {
-  if (element.shadowRoot || element.querySelector(CONTROLS)) {
+  if (of(element).shadowRoot || of(element).querySelector(CONTROLS)) {
     return '';
   }
-  for (const child of element.querySelectorAll('*')) {
-    if (child.shadowRoot || !styleOf(child).display.startsWith('inline')) {
+  for (const child of of(element).querySelectorAll('*')) {
+    if (of(child).shadowRoot || !styleOf(child).display.startsWith('inline')) {
       return '';
     }
   }
-  return squash(element.innerText);
+  return squash(of(element).innerText);
 }
 
 function snapshot() {
@@ -340,7 +374,7 @@ function snapshot() {
   const states = (element, role) => {
     const parts = [];
     if (role === 'heading') {
-      const level = element.getAttribute('aria-level') || tagOf(element).slice(1);
+      const level = of(element).getAttribute('aria-level') || tagOf(element).slice(1);
       parts.push(`level=${level}`);
     }
     if (['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio'].includes(role)) {
@@ -348,10 +382,10 @@ function snapshot() {
         parts.push('checked');
       }
     }
-    if (element.getAttribute('aria-expanded')) {
-      parts.push(element.getAttribute('aria-expanded') === 'true' ? 'expanded' : 'collapsed');
+    if (of(element).getAttribute('aria-expanded')) {
+      parts.push(of(element).getAttribute('aria-expanded') === 'true' ? 'expanded' : 'collapsed');
     }
-    if (element.getAttribute('aria-selected') === 'true') {
+    if (of(element).getAttribute('aria-selected') === 'true') {
       parts.push('selected');
     }
     if (!isEnabled(element)) {
@@ -366,34 +400,34 @@ function snapshot() {
   const visitChildren = (element, depth) => {
     const roots = childRoots(element);
     const visit = (node) => {
-      if (node.nodeType === Node.TEXT_NODE) {
-        const text = squash(node.nodeValue);
+      if (of(node).nodeType === Node.TEXT_NODE) {
+        const text = squash(of(node).nodeValue);
         // The text of a label is already the name of its field.
-        const label = element.closest('label');
+        const label = of(element).closest('label');
         const names = label?.control && labelText(label.control);
         if (text && !params.interactive && !names) {
           push(depth, `text ${JSON.stringify(clip(text, MAX_TEXT))}`);
         }
-      } else if (node.nodeType === Node.ELEMENT_NODE) {
+      } else if (of(node).nodeType === Node.ELEMENT_NODE) {
         visitElement(node, depth);
       }
     };
-    if (tagOf(element) === 'slot' && element.assignedNodes().length) {
-      element.assignedNodes().forEach(visit);
+    if (tagOf(element) === 'slot' && of(element).assignedNodes().length) {
+      of(element).assignedNodes().forEach(visit);
       return;
     }
     if (roots.length) {
-      roots.forEach((root) => (root.body ? [root.body] : root.childNodes).forEach(visit));
+      roots.forEach((root) => (of(root).body ? [of(root).body] : of(root).childNodes).forEach(visit));
       return;
     }
-    element.childNodes.forEach(visit);
+    of(element).childNodes.forEach(visit);
   };
 
   const visitElement = (element, depth) => {
     if (truncated || ['script', 'style', 'noscript', 'template', 'head'].includes(tagOf(element))) {
       return;
     }
-    if (element.getAttribute('aria-hidden') === 'true') {
+    if (of(element).getAttribute('aria-hidden') === 'true') {
       return;
     }
     const style = styleOf(element);
@@ -403,12 +437,12 @@ function snapshot() {
     const role = roleOf(element);
     const interactive =
       INTERACTIVE_ROLES.has(role) ||
-      (element.hasAttribute('onclick') || element.tabIndex >= 0) && tagOf(element) !== 'iframe' &&
+      (of(element).hasAttribute('onclick') || of(element).tabIndex >= 0) && tagOf(element) !== 'iframe' &&
         !['html', 'body'].includes(tagOf(element));
     const shown = isVisible(element);
     const listed = shown && (interactive || (role && !params.interactive));
     const text = shown && !interactive && role !== 'heading' ? plainText(element) : '';
-    if (text && !element.closest('label')) {
+    if (text && !of(element).closest('label')) {
       if (!params.interactive) {
         push(depth, `${role || 'text'} ${JSON.stringify(clip(text, MAX_TEXT))}`);
       }
@@ -422,7 +456,7 @@ function snapshot() {
 
     const label = role || 'clickable';
     let name = nameOf(element, role);
-    const byContent = NAMED_BY_CONTENT.has(role) || (!role && !element.querySelector('*'));
+    const byContent = NAMED_BY_CONTENT.has(role) || (!role && !of(element).querySelector('*'));
     if (!name && byContent) {
       name = contentText(element);
     }
@@ -438,19 +472,19 @@ function snapshot() {
     line += states(element, role);
     const editable = ['textbox', 'searchbox', 'spinbutton', 'slider', 'combobox', 'listbox'];
     if (editable.includes(role)) {
-      const value = inputType(element) === 'password' && element.value ? '••••' : valueOf(element);
+      const value = inputType(element) === 'password' && of(element).value ? '••••' : valueOf(element);
       if (value) {
         line += ` value=${JSON.stringify(clip(value, MAX_NAME))}`;
       }
     }
     if (role === 'link') {
-      line += ` url=${JSON.stringify(clip(element.getAttribute('href') || '', MAX_NAME))}`;
+      line += ` url=${JSON.stringify(clip(of(element).getAttribute('href') || '', MAX_NAME))}`;
     }
     push(depth, line);
 
     if (tagOf(element) === 'select') {
       if (!params.interactive) {
-        [...element.options].forEach((option) =>
+        [...of(element).options].forEach((option) =>
           push(depth + 1, `option ${JSON.stringify(squash(option.label))}${option.selected ? ' [selected]' : ''}`));
       }
       return;
@@ -460,19 +494,19 @@ function snapshot() {
     }
     // Text inside is already the name. Controls inside, such as a link in a
     // heading or a button in a table cell, still need their own line.
-    if (byContent && !element.querySelector(CONTROLS)) {
+    if (byContent && !of(element).querySelector(CONTROLS)) {
       return;
     }
     visitChildren(element, depth + 1);
   };
 
-  const title = document.title;
+  const title = of(document).title;
   const heading = `document ${JSON.stringify(title)}`;
   lines.push(`- ${heading}`);
   if (params.selector) {
     visitElement(target(), 1);
-  } else if (document.body) {
-    visitElement(document.body, 1);
+  } else if (of(document).body) {
+    visitElement(of(document).body, 1);
   }
   if (truncated) {
     lines.push(`- … cut off after ${MAX_SNAPSHOT_LINES} lines; pass a selector to read one part`);
@@ -481,7 +515,7 @@ function snapshot() {
     url: location.href,
     title,
     snapshot: lines.join('\n'),
-    text: clip(document.body?.innerText || '', 100000),
+    text: clip(of(of(document).body)?.innerText || '', 100000),
     refs: found,
     truncated,
   };
@@ -490,7 +524,7 @@ function snapshot() {
 // ----------------------------------------------------------------- actions
 
 function reveal(element) {
-  element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  of(element).scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
 }
 
 function ready(element) {
@@ -504,9 +538,72 @@ function ready(element) {
   return element;
 }
 
-function fireMouse(element, type, detail = 1) {
-  const view = element.ownerDocument.defaultView;
-  const box = element.getBoundingClientRect();
+const describe = (element) => {
+  const name = clip(squash(nameOf(element) || of(element).innerText), 60);
+  const id = of(element).getAttribute('id');
+  return `<${tagOf(element)}${id ? ` id=${JSON.stringify(id)}` : ''}>${name && ` ${JSON.stringify(name)}`}`;
+};
+
+// Whether `inner` is `outer` or inside it, also across shadow roots.
+function holds(outer, inner) {
+  for (let node = inner; node; node = of(node).parentNode || of(node).host) {
+    if (node === outer) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// What a click at this point of the element's window lands on, or the element
+// itself if it is the one, or a label that passes the click on to it.
+function hitAt(element, x, y) {
+  const hit = of(of(element).getRootNode()).elementFromPoint(x, y);
+  if (!hit) {
+    return null;
+  }
+  if (!holds(element, hit) && of(of(hit).closest('label'))?.control !== element) {
+    return hit;
+  }
+  // Something in the page around a frame can cover the frame.
+  const frame = viewOf(element).frameElement;
+  if (frame) {
+    const box = of(frame).getBoundingClientRect();
+    const scale = box.width / frame.offsetWidth || 1;
+    const outside = (start, border, inner) => start + (border + inner) * scale;
+    const around = hitAt(
+      frame, outside(box.x, frame.clientLeft, x), outside(box.y, frame.clientTop, y));
+    return around === frame ? element : around;
+  }
+  return element;
+}
+
+// Where a click reaches the element. A link that wraps over two lines has a
+// box for each, and the middle of the whole can lie outside both.
+function clickPoint(element) {
+  const center = (box) => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 });
+  const whole = center(of(element).getBoundingClientRect());
+  const { innerWidth, innerHeight } = window;
+  if (!innerWidth || !innerHeight) {
+    // A tab that was never shown has no size, so nothing can be hit in it.
+    return whole;
+  }
+  let cover = null;
+  const boxes = [...of(element).getClientRects()].filter((box) => box.width && box.height);
+  for (const point of [whole, ...boxes.slice(0, 20).map(center)]) {
+    const hit = hitAt(element, point.x, point.y);
+    if (hit === element) {
+      return point;
+    }
+    cover ??= hit;
+  }
+  const name = params.selector || 'the element';
+  throw invalid(cover
+    ? `${name} is covered: a click there would reach ${describe(cover)}`
+    : `${name} is outside the visible part of the page`);
+}
+
+function fireMouse(element, type, point, detail = 1) {
+  const view = viewOf(element);
   const options = {
     bubbles: !/(enter|leave)$/.test(type),
     cancelable: true,
@@ -515,47 +612,49 @@ function fireMouse(element, type, detail = 1) {
     detail,
     button: 0,
     buttons: /down$/.test(type) ? 1 : 0,
-    clientX: box.x + box.width / 2,
-    clientY: box.y + box.height / 2,
+    clientX: point.x,
+    clientY: point.y,
   };
   const pointer = type.startsWith('pointer');
   const event = pointer
     ? new view.PointerEvent(type, { ...options, pointerId: 1, pointerType: 'mouse', isPrimary: true })
     : new view.MouseEvent(type, options);
-  return element.dispatchEvent(event);
+  return of(element).dispatchEvent(event);
 }
 
-function hover(element) {
+function hover(element, point = clickPoint(element)) {
   for (const type of [
     'pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove',
   ]) {
-    fireMouse(element, type);
+    fireMouse(element, type, point);
   }
 }
 
 function click(element, detail = 1) {
-  hover(element);
-  fireMouse(element, 'pointerdown', detail);
-  if (fireMouse(element, 'mousedown', detail)) {
-    const focusable = element.closest('a[href], button, input, select, textarea, [tabindex], [contenteditable]');
+  const point = clickPoint(element);
+  hover(element, point);
+  fireMouse(element, 'pointerdown', point, detail);
+  if (fireMouse(element, 'mousedown', point, detail)) {
+    const focusable = of(element).closest('a[href], button, input, select, textarea, [tabindex], [contenteditable]');
     if (focusable) {
-      focusable.focus({ preventScroll: true });
+      of(focusable).focus({ preventScroll: true });
     } else {
-      activeElement().blur?.();
+      of(activeElement()).blur?.();
     }
   }
-  fireMouse(element, 'pointerup', detail);
-  fireMouse(element, 'mouseup', detail);
-  if (detail === 1 && typeof element.click === 'function') {
-    element.click();
+  fireMouse(element, 'pointerup', point, detail);
+  fireMouse(element, 'mouseup', point, detail);
+  if (detail === 1 && typeof of(element).click === 'function') {
+    of(element).click();
   } else {
-    fireMouse(element, 'click', detail);
+    fireMouse(element, 'click', point, detail);
   }
+  return point;
 }
 
 function fireInput(element, data) {
-  const view = element.ownerDocument.defaultView;
-  element.dispatchEvent(new view.InputEvent('input', {
+  const view = viewOf(element);
+  of(element).dispatchEvent(new view.InputEvent('input', {
     bubbles: true, composed: true, data, inputType: 'insertText',
   }));
 }
@@ -566,7 +665,7 @@ const isTextField = (element) =>
     !['button', 'checkbox', 'file', 'hidden', 'image', 'radio', 'reset', 'submit'].includes(inputType(element)));
 
 function editable(element) {
-  if (isTextField(element) ? element.readOnly : !element.isContentEditable) {
+  if (isTextField(element) ? of(element).readOnly : !of(element).isContentEditable) {
     throw invalid(`${params.selector || 'the focused element'} is not an editable field`);
   }
   return ready(element);
@@ -574,27 +673,27 @@ function editable(element) {
 
 function fill(element, text) {
   editable(element);
-  element.focus({ preventScroll: true });
+  of(element).focus({ preventScroll: true });
   if (isTextField(element)) {
-    element.value = text;
-    if (text && !element.value) {
+    of(element).value = text;
+    if (text && !of(element).value) {
       throw invalid(`a ${inputType(element)} field does not accept ${JSON.stringify(text)}`);
     }
     fireInput(element, text);
-    element.dispatchEvent(new Event('change', { bubbles: true }));
+    of(element).dispatchEvent(new Event('change', { bubbles: true }));
     return;
   }
-  const page = element.ownerDocument;
-  page.getSelection().selectAllChildren(element);
-  page.execCommand(text ? 'insertText' : 'delete', false, text);
+  const page = of(element).ownerDocument;
+  of(page).getSelection().selectAllChildren(element);
+  of(page).execCommand(text ? 'insertText' : 'delete', false, text);
 }
 
 function insertText(element, text) {
-  if (element.ownerDocument.execCommand('insertText', false, text)) {
+  if (of(of(element).ownerDocument).execCommand('insertText', false, text)) {
     return;
   }
   if (isTextField(element)) {
-    element.value += text;
+    of(element).value += text;
     fireInput(element, text);
   }
 }
@@ -619,7 +718,7 @@ function parseKey(combo) {
   if (!key) {
     throw invalid(`not a key: ${combo}`);
   }
-  if (key.length > 1 && !(key in KEY_CODES) && !/^F([1-9]|1[0-2])$/.test(key)) {
+  if (!isCharacter(key) && !(key in KEY_CODES) && !/^F([1-9]|1[0-2])$/.test(key)) {
     throw invalid(`unknown key: ${key}`);
   }
   const unknown = names.find((name) => !['Control', 'Shift', 'Alt', 'Meta'].includes(name));
@@ -635,9 +734,12 @@ function parseKey(combo) {
   };
 }
 
+// One character, which can take two units of a string, as an emoji does.
+const isCharacter = (key) => [...key].length === 1;
+
 function fireKey(element, type, key) {
-  const view = element.ownerDocument.defaultView;
-  const character = key.key.length === 1;
+  const view = viewOf(element);
+  const character = isCharacter(key.key);
   const upper = key.key.toUpperCase();
   let code = key.key;
   if (key.key === ' ') {
@@ -648,9 +750,9 @@ function fireKey(element, type, key) {
     code = `Digit${key.key}`;
   }
   const keyCode =
-    type === 'keypress' && character ? key.key.charCodeAt(0)
-      : KEY_CODES[key.key] || (character ? upper.charCodeAt(0) : 0);
-  return element.dispatchEvent(new view.KeyboardEvent(type, {
+    type === 'keypress' && character ? key.key.codePointAt(0)
+      : KEY_CODES[key.key] || (character ? upper.codePointAt(0) : 0);
+  return of(element).dispatchEvent(new view.KeyboardEvent(type, {
     ...key, code, keyCode, which: keyCode, bubbles: true, cancelable: true, composed: true, view,
   }));
 }
@@ -660,60 +762,60 @@ function submitFrom(field) {
   if (!form) {
     return;
   }
-  const button = [...form.elements].find((element) =>
+  const button = [...of(form).elements].find((element) =>
     ['submit', 'image'].includes(inputType(element)) ||
-    (tagOf(element) === 'button' && element.type === 'submit'));
+    (tagOf(element) === 'button' && of(element).type === 'submit'));
   if (button) {
     if (isEnabled(button)) {
       button.click();
     }
-  } else if ([...form.elements].filter(isTextField).length === 1) {
-    form.requestSubmit();
+  } else if ([...of(form).elements].filter(isTextField).length === 1) {
+    of(form).requestSubmit();
   }
 }
 
 function moveFocus(from, backwards) {
   const stops = queryAll('a[href], button, input, select, textarea, summary, [tabindex], [contenteditable]')
-    .filter((element) => element.tabIndex >= 0 && isEnabled(element) && isVisible(element));
+    .filter((element) => of(element).tabIndex >= 0 && isEnabled(element) && isVisible(element));
   const step = backwards ? -1 : 1;
   const at = stops.indexOf(from);
   const next = at < 0 ? (backwards ? stops.length - 1 : 0) : (at + step + stops.length) % stops.length;
-  stops[next]?.focus();
+  of(stops[next])?.focus();
 }
 
 // What the browser would do itself for a real key press.
 function keyDefault(element, key) {
-  const page = element.ownerDocument;
+  const page = of(element).ownerDocument;
   const command = key.ctrlKey || key.metaKey;
-  const text = isTextField(element) || element.isContentEditable;
+  const text = isTextField(element) || of(element).isContentEditable;
   if (command || key.altKey) {
     if (command && key.key.toLowerCase() === 'a') {
-      page.execCommand('selectAll');
+      of(page).execCommand('selectAll');
     }
     return;
   }
-  const multiline = tagOf(element) === 'textarea' || element.isContentEditable;
+  const multiline = tagOf(element) === 'textarea' || of(element).isContentEditable;
   const caret = (direction, unit) =>
-    page.getSelection().modify(key.shiftKey ? 'extend' : 'move', direction, unit);
+    of(page).getSelection().modify(key.shiftKey ? 'extend' : 'move', direction, unit);
   switch (key.key) {
     case 'Enter':
       if (multiline) {
-        page.execCommand('insertLineBreak');
+        of(page).execCommand('insertLineBreak');
       } else if (text) {
-        element.dispatchEvent(new Event('change', { bubbles: true }));
+        of(element).dispatchEvent(new Event('change', { bubbles: true }));
         submitFrom(element);
-      } else if (element.matches('a[href], button, summary, input')) {
-        element.click();
+      } else if (of(element).matches('a[href], button, summary, input')) {
+        of(element).click();
       }
       return;
     case 'Tab':
       moveFocus(element, key.shiftKey);
       return;
     case 'Backspace':
-      page.execCommand('delete');
+      of(page).execCommand('delete');
       return;
     case 'Delete':
-      page.execCommand('forwardDelete');
+      of(page).execCommand('forwardDelete');
       return;
     case 'ArrowLeft':
       caret('backward', 'character');
@@ -729,19 +831,19 @@ function keyDefault(element, key) {
       return;
     default:
   }
-  if (key.key.length !== 1) {
+  if (!isCharacter(key.key)) {
     return;
   }
   if (text) {
     insertText(element, key.key);
-  } else if (key.key === ' ' && element.matches('button, summary, input')) {
-    element.click();
+  } else if (key.key === ' ' && of(element).matches('button, summary, input')) {
+    of(element).click();
   }
 }
 
 function press(element, key) {
   const down = fireKey(element, 'keydown', key);
-  const typed = key.key.length === 1 || key.key === 'Enter';
+  const typed = isCharacter(key.key) || key.key === 'Enter';
   if (down && (!typed || fireKey(activeElement(), 'keypress', key))) {
     keyDefault(activeElement(), key);
   }
@@ -751,14 +853,14 @@ function press(element, key) {
 function type(element, text) {
   editable(element);
   if (activeElement() !== element) {
-    element.focus({ preventScroll: true });
+    of(element).focus({ preventScroll: true });
     try {
-      element.setSelectionRange(element.value.length, element.value.length);
+      of(element).setSelectionRange(of(element).value.length, of(element).value.length);
     } catch {
       // Not a field with a caret position, such as an email or a rich editor.
       if (!isTextField(element)) {
-        element.ownerDocument.getSelection().selectAllChildren(element);
-        element.ownerDocument.getSelection().collapseToEnd();
+        of(of(element).ownerDocument).getSelection().selectAllChildren(element);
+        of(of(element).ownerDocument).getSelection().collapseToEnd();
       }
     }
   }
@@ -769,8 +871,14 @@ function type(element, text) {
 
 function setChecked(element, checked) {
   if (isChecked(element) !== checked) {
-    ready(element);
-    click(element);
+    // A styled checkbox is often hidden, with its label in its place.
+    const label = [...(of(element).labels || [])].find(isVisible);
+    if (label && !isVisible(element)) {
+      ready(label);
+      click(label);
+    } else {
+      click(ready(element));
+    }
     if (isChecked(element) !== checked) {
       throw invalid(`${params.selector} did not become ${checked ? 'checked' : 'unchecked'}`);
     }
@@ -783,7 +891,7 @@ function select(element, value) {
     throw invalid(`${params.selector} is not a select element`);
   }
   ready(element);
-  const options = [...element.options];
+  const options = [...of(element).options];
   const option =
     options.find((candidate) => candidate.value === value) ||
     options.find((candidate) => squash(candidate.label) === squash(value));
@@ -794,27 +902,27 @@ function select(element, value) {
   if (option.disabled) {
     throw invalid(`option ${JSON.stringify(value)} is disabled`);
   }
-  element.focus({ preventScroll: true });
+  of(element).focus({ preventScroll: true });
   option.selected = true;
-  element.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-  element.dispatchEvent(new Event('change', { bubbles: true }));
-  return { value: element.value };
+  of(element).dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  of(element).dispatchEvent(new Event('change', { bubbles: true }));
+  return { value: of(element).value };
 }
 
 function scroll() {
-  const scroller = params.selector ? target() : document.scrollingElement || document.documentElement;
-  scroller.scrollBy({ left: params.dx || 0, top: params.dy || 0, behavior: 'instant' });
-  return { x: scroller.scrollLeft, y: scroller.scrollTop };
+  const scroller = params.selector ? target() : of(document).scrollingElement || of(document).documentElement;
+  of(scroller).scrollBy({ left: params.dx || 0, top: params.dy || 0, behavior: 'instant' });
+  return { x: of(scroller).scrollLeft, y: of(scroller).scrollTop };
 }
 
 function highlight(element) {
   reveal(element);
-  const { outline, outlineOffset } = element.style;
-  element.style.outline = '3px solid #f5a623';
-  element.style.outlineOffset = '2px';
+  const { outline, outlineOffset } = of(element).style;
+  of(element).style.outline = '3px solid #f5a623';
+  of(element).style.outlineOffset = '2px';
   setTimeout(() => {
-    element.style.outline = outline;
-    element.style.outlineOffset = outlineOffset;
+    of(element).style.outline = outline;
+    of(element).style.outlineOffset = outlineOffset;
   }, 2000);
 }
 
@@ -827,7 +935,7 @@ const matches = (text, wanted) => {
 
 function findBy(kind) {
   const byAttribute = (name, wanted) =>
-    queryAll(`[${name}]`).filter((element) => matches(element.getAttribute(name), wanted));
+    queryAll(`[${name}]`).filter((element) => matches(of(element).getAttribute(name), wanted));
   switch (kind) {
     case 'role':
       return queryAll('*').filter((element) => {
@@ -838,10 +946,10 @@ function findBy(kind) {
     case 'text': {
       const holding = queryAll('body, body *, :host > *').filter((element) =>
         !['script', 'style', 'noscript'].includes(tagOf(element)) &&
-        isVisible(element) && matches(element.innerText ?? '', params.text));
+        isVisible(element) && matches(of(element).innerText ?? '', params.text));
       // The innermost elements, not every ancestor that contains the text.
       return holding.filter((element) =>
-        !holding.some((other) => other !== element && element.contains(other)));
+        !holding.some((other) => other !== element && of(element).contains(other)));
     }
     case 'label':
       return queryAll('input, select, textarea, button, [role], [contenteditable]')
@@ -854,7 +962,7 @@ function findBy(kind) {
       return byAttribute('title', params.title);
     case 'testid':
       return queryAll('[data-testid]')
-        .filter((element) => element.getAttribute('data-testid') === params.testid);
+        .filter((element) => of(element).getAttribute('data-testid') === params.testid);
     case 'first':
       return queryAll(params.selector).slice(0, 1);
     case 'last':
@@ -897,14 +1005,14 @@ function conditionMet() {
     }
   }
   if (params.text_contains !== undefined) {
-    return (document.body?.innerText || '').includes(params.text_contains);
+    return (of(of(document).body)?.innerText || '').includes(params.text_contains);
   }
   if (params.url_contains !== undefined) {
     return location.href.includes(params.url_contains);
   }
   return params.load_state === 'interactive'
-    ? document.readyState !== 'loading'
-    : document.readyState === 'complete';
+    ? of(document).readyState !== 'loading'
+    : of(document).readyState === 'complete';
 }
 
 function storage() {
@@ -927,14 +1035,13 @@ const OPERATIONS = {
   dblclick: () => {
     const element = ready(target());
     click(element);
-    click(element, 2);
-    fireMouse(element, 'dblclick', 2);
+    fireMouse(element, 'dblclick', click(element, 2), 2);
     return done();
   },
   hover: () => (hover(ready(target())), done()),
   focus: () => {
     const element = ready(target());
-    element.focus();
+    of(element).focus();
     if (activeElement() !== element) {
       throw invalid(`${params.selector} cannot take the focus`);
     }
@@ -945,7 +1052,7 @@ const OPERATIONS = {
   press: () => {
     const key = parseKey(params.key);
     if (params.selector) {
-      ready(target()).focus();
+      of(ready(target())).focus();
     }
     press(activeElement(), key);
     return done();
@@ -962,20 +1069,20 @@ const OPERATIONS = {
     // Unlike a style element, this works whatever the page's security policy.
     const sheet = new CSSStyleSheet();
     sheet.replaceSync(params.css);
-    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    of(document).adoptedStyleSheets = [...of(document).adoptedStyleSheets, sheet];
     return done();
   },
-  'get.title': () => value('title', document.title),
+  'get.title': () => value('title', of(document).title),
   'get.text': () => {
     const element = target();
-    return value('text', element.innerText ?? element.textContent);
+    return value('text', of(element).innerText ?? of(element).textContent);
   },
   'get.value': () => value('text', valueOf(target())),
-  'get.html': () => value('html', params.selector ? target().outerHTML : document.documentElement.outerHTML),
-  'get.attr': () => ({ value: target().getAttribute(params.name) }),
+  'get.html': () => value('html', params.selector ? of(target()).outerHTML : of(of(document).documentElement).outerHTML),
+  'get.attr': () => ({ value: of(target()).getAttribute(params.name) }),
   'get.count': () => value('count', queryAll(params.selector).length),
   'get.box': () => {
-    const { x, y, width, height } = target().getBoundingClientRect();
+    const { x, y, width, height } = of(target()).getBoundingClientRect();
     return { value: { x, y, width, height } };
   },
   'get.styles': () => {
@@ -1003,7 +1110,7 @@ const OPERATIONS = {
   },
 };
 
-const reply = (outcome) => JSON.stringify({ ...outcome, next_ref: refs.next });
+const reply = (outcome) => JSON.stringify({ ...outcome, next_ref: nextNumber });
 try {
   return reply({
     result: op.startsWith('find.') ? findResult(op.slice(5)) : OPERATIONS[op](),

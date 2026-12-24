@@ -4200,7 +4200,7 @@ impl LiveBrowserHandles {
         self.load_state
             .record_explicit_navigation(url, current_uri.as_deref());
         self.url_entry.set_text(url);
-        self.automation.navigating();
+        self.automation.navigating(&self.webview, url);
         self.webview.load_uri(url);
     }
 

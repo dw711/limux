@@ -23,7 +23,7 @@ limux browser "$tab" screenshot --out dashboard.png
 
 ## Elements
 
-Name an element by a CSS selector, or by a reference such as `@e3` from `snapshot` or `find`. A reference stays valid until its element leaves the page, and is never used again for another one. `find` looks for elements by what they are:
+Name an element by a CSS selector, or by a reference such as `@e3` from `snapshot` or `find`. A reference stays valid until its element leaves the page, and is never used again for another one, in any tab. `find` looks for elements by what they are:
 
 ```bash
 limux browser "$tab" find role button --name "Sign in"
@@ -32,6 +32,10 @@ limux browser "$tab" find text "Forgot password" --exact
 ```
 
 Selectors, snapshots and `find` also reach into open shadow roots and into frames of the same site.
+
+An option comes with two dashes, so put `--` before text that starts with them: `limux browser "$tab" fill @e1 -- --help`.
+
+A click fails if something else covers the element, such as a dialog, and names what is in the way.
 
 ## Waiting
 
@@ -54,9 +58,11 @@ limux browser "$tab" eval "document.title"
 limux browser "$tab" eval "fetch('/api/health').then(r => r.status)"
 ```
 
+A script that never ends keeps the page busy, and other commands for that tab time out. `goto` then stops the page and opens the new one, after a few seconds.
+
 ## Console
 
-`console` prints what the page wrote to its console, and `errors` its uncaught errors and files that failed to load. Limux keeps the latest 500 messages, across pages, until `console clear`.
+`console` prints what the page wrote to its console, and `errors` its uncaught errors and files that failed to load. Limux keeps the latest 500 of each, across pages, until `console clear`.
 
 ```bash
 limux browser "$tab" errors

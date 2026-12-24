@@ -3942,7 +3942,7 @@ fn ensure_placeholder_screenshot_file(path: &Path) -> Result<()> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BrowserInvocation {
-    browser_args: Vec<String>,
+    options: BrowserOptions,
     local_json: bool,
     workspace: Option<String>,
     surface: Option<String>,
@@ -4007,75 +4007,170 @@ fn is_browser_subcommand(token: &str) -> bool {
     )
 }
 
-fn parse_browser_invocation(args: &[String], json_output: bool) -> Result<BrowserInvocation> {
-    let mut browser_args = args.to_vec();
-    let mut local_json = json_output;
+/// Options that take a value, and the subcommands each belongs to. An empty
+/// list means every subcommand.
+const BROWSER_VALUE_OPTIONS: &[(&str, &[&str])] = &[
+    ("--workspace", &[]),
+    ("--surface", &[]),
+    ("--id-format", &[]),
+    ("--timeout-ms", &["wait"]),
+    ("--load-state", &["wait"]),
+    ("--function", &["wait"]),
+    ("--url", &["wait"]),
+    ("--text", &["wait", "fill", "type"]),
+    (
+        "--selector",
+        &[
+            "wait",
+            "snapshot",
+            "click",
+            "dblclick",
+            "hover",
+            "focus",
+            "check",
+            "uncheck",
+            "scroll-into-view",
+            "highlight",
+            "type",
+            "fill",
+            "select",
+            "press",
+            "keydown",
+            "keyup",
+            "scroll",
+            "get",
+            "is",
+        ],
+    ),
+    ("--out", &["screenshot"]),
+    ("--attr", &["get"]),
+    ("--property", &["get"]),
+    ("--name", &["find", "cookies"]),
+    ("--value", &["select", "cookies"]),
+    ("--dx", &["scroll"]),
+    ("--dy", &["scroll"]),
+];
+const BROWSER_FLAGS: &[(&str, &[&str])] = &[
+    ("--json", &[]),
+    ("--interactive", &["snapshot"]),
+    ("--full-page", &["screenshot"]),
+    ("--exact", &["find"]),
+    ("--snapshot-after", &["goto", "navigate", "fill"]),
+];
 
-    while browser_args.last().map(|s| s.as_str()) == Some("--json") {
-        local_json = true;
-        browser_args.pop();
+/// The most words a subcommand takes after its name, if there is a limit.
+fn browser_word_limit(subcommand: &str) -> Option<usize> {
+    match subcommand {
+        "eval" | "addscript" | "addinitscript" | "addstyle" => None,
+        "storage" => Some(4),
+        "find" | "get" | "cookies" => Some(3),
+        "fill" | "type" | "select" | "is" | "tab" | "state" => Some(2),
+        "screenshot" | "url" | "get-url" | "back" | "forward" | "reload" => Some(0),
+        _ => Some(1),
+    }
+}
+
+/// The options given to a browser subcommand, by name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct BrowserOptions(BTreeMap<&'static str, String>);
+
+impl BrowserOptions {
+    fn value(&self, name: &str) -> Option<String> {
+        self.0.get(name).cloned()
     }
 
-    let workspace = parse_opt(&browser_args, "--workspace");
-    if let Some(ref ws) = workspace {
-        if ws.trim().is_empty() {
-            bail!("--workspace requires a non-empty target");
+    fn flag(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+}
+
+/// Split into options and other words. Words after `--` are never options, and
+/// anything else that starts with two dashes has to be a known one, so that
+/// text for a page is not lost.
+fn split_browser_args(args: &[String]) -> Result<(BrowserOptions, Vec<String>)> {
+    let mut options = BrowserOptions::default();
+    let mut words = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            words.extend(args.cloned());
+            break;
         }
-    } else if parse_flag(&browser_args, "--workspace") {
-        bail!("--workspace requires a non-empty target");
-    }
-    let mut surface = parse_terminal_surface(&browser_args)?;
-
-    let mut positional: Vec<String> = Vec::new();
-    let mut skip = false;
-    for (idx, arg) in browser_args.iter().enumerate() {
-        if skip {
-            skip = false;
+        if !arg.starts_with("--") {
+            words.push(arg.clone());
             continue;
         }
-        match arg.as_str() {
-            "--workspace" | "--surface" | "--id-format" | "--timeout-ms" | "--load-state"
-            | "--out" | "--selector" | "--text" | "--attr" | "--property" | "--name"
-            | "--value" | "--function" | "--url" | "--dx" | "--dy" => {
-                if idx + 1 < browser_args.len() {
-                    skip = true;
-                }
-            }
-            value if value.starts_with('-') => {}
-            _ => positional.push(arg.clone()),
+        let (name, attached) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        let known = |list: &[(&'static str, _)]| {
+            list.iter()
+                .map(|(option, _)| *option)
+                .find(|option| *option == name)
+        };
+        if let Some(option) = known(BROWSER_VALUE_OPTIONS) {
+            let value = attached
+                .or_else(|| args.next().cloned())
+                .ok_or_else(|| anyhow!("{option} requires a value"))?;
+            options.0.insert(option, value);
+        } else if let (Some(flag), None) = (known(BROWSER_FLAGS), attached) {
+            options.0.insert(flag, String::new());
+        } else {
+            bail!("unknown browser option {arg}; put -- before text that starts with dashes");
         }
     }
+    Ok((options, words))
+}
 
-    if positional.is_empty() {
-        bail!("browser requires a subcommand");
-    }
+fn parse_browser_invocation(args: &[String], json_output: bool) -> Result<BrowserInvocation> {
+    let (options, mut words) = split_browser_args(args)?;
+    let target = |name: &str| match options.value(name) {
+        Some(target) if target.trim_start_matches("surface:").trim().is_empty() => {
+            Err(anyhow!("{name} requires a non-empty target"))
+        }
+        target => Ok(target),
+    };
+    let workspace = target("--workspace")?;
+    let mut surface = target("--surface")?;
 
-    let mut pos_idx = 0usize;
-    let first = positional[0].clone();
     if surface.is_none()
-        && !is_browser_subcommand(&first)
-        && (first.contains(':') || first.contains('-'))
+        && words.first().is_some_and(|first| {
+            !is_browser_subcommand(first) && (first.contains(':') || first.contains('-'))
+        })
     {
-        surface = Some(first);
-        pos_idx = 1;
+        surface = Some(words.remove(0));
     }
-
-    if pos_idx >= positional.len() {
+    if words.is_empty() {
         bail!("browser requires a subcommand");
+    }
+    let subcommand = words.remove(0);
+
+    for (option, subcommands) in BROWSER_VALUE_OPTIONS.iter().chain(BROWSER_FLAGS) {
+        if options.flag(option)
+            && !subcommands.is_empty()
+            && !subcommands.contains(&subcommand.as_str())
+        {
+            bail!("browser {subcommand} has no option {option}");
+        }
+    }
+    if let Some(extra) = browser_word_limit(&subcommand).and_then(|limit| words.get(limit)) {
+        bail!("browser {subcommand} does not take {extra:?}; quote text that has spaces");
     }
 
     Ok(BrowserInvocation {
-        browser_args,
-        local_json,
+        local_json: json_output || options.flag("--json"),
+        options,
         workspace,
         surface,
-        subcommand: positional[pos_idx].clone(),
-        rest: positional[(pos_idx + 1)..].to_vec(),
+        subcommand,
+        rest: words,
     })
 }
 
-fn browser_number(args: &[String], option: &str) -> Result<Option<Value>> {
-    parse_opt(args, option)
+fn browser_number(options: &BrowserOptions, option: &str) -> Result<Option<Value>> {
+    options
+        .value(option)
         .map(|raw| {
             raw.parse::<f64>()
                 .ok()
@@ -4086,7 +4181,7 @@ fn browser_number(args: &[String], option: &str) -> Result<Option<Value>> {
         .transpose()
 }
 
-fn browser_wait_params(args: &[String], rest: &[String]) -> Result<Map<String, Value>> {
+fn browser_wait_params(options: &BrowserOptions, rest: &[String]) -> Result<Map<String, Value>> {
     let mut params = Map::new();
     for (option, name) in [
         ("--selector", "selector"),
@@ -4095,14 +4190,14 @@ fn browser_wait_params(args: &[String], rest: &[String]) -> Result<Map<String, V
         ("--function", "function"),
         ("--load-state", "load_state"),
     ] {
-        if let Some(value) = parse_opt(args, option) {
+        if let Some(value) = options.value(option) {
             params.insert(name.to_string(), Value::String(value));
         }
     }
     if let Some(selector) = rest.first() {
         params.insert("selector".to_string(), Value::String(selector.clone()));
     }
-    if let Some(timeout) = parse_opt(args, "--timeout-ms") {
+    if let Some(timeout) = options.value("--timeout-ms") {
         let timeout: u64 = timeout
             .parse()
             .map_err(|_| anyhow!("--timeout-ms requires a whole number"))?;
@@ -4114,12 +4209,12 @@ fn browser_wait_params(args: &[String], rest: &[String]) -> Result<Map<String, V
 /// The parameters of actions that act on an element or on the keyboard.
 fn browser_action_params(
     sub: &str,
-    args: &[String],
+    options: &BrowserOptions,
     rest: &[String],
 ) -> Result<Map<String, Value>> {
     let mut params = Map::new();
     let mut words = rest.iter().cloned();
-    let option = |name: &str| parse_opt(args, name);
+    let option = |name: &str| options.value(name);
     let mut put = |name: &str, value: Option<String>| {
         if let Some(value) = value {
             params.insert(name.to_string(), Value::String(value));
@@ -4133,9 +4228,9 @@ fn browser_action_params(
             put("key", Some(key));
             put("selector", option("--selector"));
         }
-        "type" | "select" => {
+        "fill" | "type" | "select" => {
             let selector = option("--selector").or_else(|| words.next());
-            let name = if sub == "type" { "text" } else { "value" };
+            let name = if sub == "select" { "value" } else { "text" };
             let value = option(&format!("--{name}"))
                 .or_else(|| words.next())
                 .ok_or_else(|| anyhow!("browser {sub} requires a selector and a {name}"))?;
@@ -4146,7 +4241,7 @@ fn browser_action_params(
     }
     if sub == "scroll" {
         for (option, name) in [("--dx", "dx"), ("--dy", "dy")] {
-            if let Some(number) = browser_number(args, option)? {
+            if let Some(number) = browser_number(options, option)? {
                 params.insert(name.to_string(), number);
             }
         }
@@ -4166,7 +4261,18 @@ fn browser_log_text(entries: &[Value]) -> String {
             ),
         })
         .collect();
-    lines.join("\n")
+    printable(&lines.join("\n"))
+}
+
+/// Text from a page without the characters that could control the terminal.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => char::REPLACEMENT_CHARACTER,
+            c => c,
+        })
+        .collect()
 }
 
 /// What a query found, as plain text.
@@ -4184,7 +4290,7 @@ async fn run_browser(
     json_output: bool,
 ) -> Result<CommandOutput> {
     let BrowserInvocation {
-        browser_args,
+        options,
         local_json,
         workspace,
         surface,
@@ -4244,7 +4350,7 @@ async fn run_browser(
                 p
             })
             .await?;
-            if parse_flag(&browser_args, "--snapshot-after") {
+            if options.flag("--snapshot-after") {
                 let sid = surface.as_deref().ok_or_else(|| {
                     anyhow!("browser navigate --snapshot-after requires a surface")
                 })?;
@@ -4275,7 +4381,7 @@ async fn run_browser(
             let sid = surface
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser wait requires a surface"))?;
-            let p = browser_wait_params(&browser_args, &rest)?;
+            let p = browser_wait_params(&options, &rest)?;
             let payload = browser_call(client, ws, Some(sid), "browser.wait", p).await?;
             if local_json {
                 CommandOutput::Json(payload)
@@ -4288,11 +4394,12 @@ async fn run_browser(
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser snapshot requires a surface"))?;
             let mut p = Map::new();
-            if parse_flag(&browser_args, "--interactive") {
+            if options.flag("--interactive") {
                 p.insert("interactive".to_string(), Value::Bool(true));
             }
-            if let Some(selector) =
-                parse_opt(&browser_args, "--selector").or_else(|| rest.first().cloned())
+            if let Some(selector) = options
+                .value("--selector")
+                .or_else(|| rest.first().cloned())
             {
                 p.insert("selector".to_string(), Value::String(selector));
             }
@@ -4301,9 +4408,9 @@ async fn run_browser(
                 CommandOutput::Json(payload)
             } else {
                 let url = get_string(&payload, &["url"]).unwrap_or_default();
-                if parse_flag(&browser_args, "--interactive") && url == "about:blank" {
+                if options.flag("--interactive") && url == "about:blank" {
                     CommandOutput::Text("about:blank\nNo interactive elements found; try `browser <surface> get url`.".to_string())
-                } else if parse_flag(&browser_args, "--interactive") {
+                } else if options.flag("--interactive") {
                     let mut text = get_string(&payload, &["snapshot", "text"])
                         .unwrap_or_else(|| "OK".to_string());
                     if let Some(refs) = payload.get("refs").and_then(Value::as_object) {
@@ -4330,11 +4437,11 @@ async fn run_browser(
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser screenshot requires a surface"))?;
             let mut p = Map::new();
-            if parse_flag(&browser_args, "--full-page") {
+            if options.flag("--full-page") {
                 p.insert("full_page".to_string(), Value::Bool(true));
             }
             let mut payload = browser_call(client, ws, Some(sid), "browser.screenshot", p).await?;
-            let out = parse_opt(&browser_args, "--out");
+            let out = options.value("--out");
             let saved = get_string(&payload, &["path"]).map(PathBuf::from);
             let mut path = match get_string(&payload, &["path"]) {
                 Some(path) => path,
@@ -4360,7 +4467,7 @@ async fn run_browser(
                 obj.insert("url".to_string(), Value::String(url.clone()));
                 obj.remove("png_base64");
             }
-            if parse_opt(&browser_args, "--out").is_some() {
+            if options.value("--out").is_some() {
                 CommandOutput::Text(format!("OK {}", path))
             } else if local_json {
                 CommandOutput::Json(payload)
@@ -4379,7 +4486,7 @@ async fn run_browser(
             match locator.as_str() {
                 "role" => {
                     params.insert("role".to_string(), Value::String(value));
-                    if let Some(name) = parse_opt(&browser_args, "--name") {
+                    if let Some(name) = options.value("--name") {
                         params.insert("name".to_string(), Value::String(name));
                     }
                 }
@@ -4398,7 +4505,7 @@ async fn run_browser(
                     params.insert(locator.clone(), Value::String(value));
                 }
             }
-            if parse_flag(&browser_args, "--exact") {
+            if options.flag("--exact") {
                 params.insert("exact".to_string(), Value::Bool(true));
             }
             let payload = browser_call(client, ws, Some(sid), &method, params).await?;
@@ -4431,7 +4538,8 @@ async fn run_browser(
             let sid = surface
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser click requires a surface"))?;
-            let selector = parse_opt(&browser_args, "--selector")
+            let selector = options
+                .value("--selector")
                 .or_else(|| rest.first().cloned())
                 .ok_or_else(|| anyhow!("browser click requires a selector"))?;
             let payload = browser_call(client, ws, Some(sid), "browser.click", {
@@ -4446,20 +4554,9 @@ async fn run_browser(
             let sid = surface
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser fill requires a surface"))?;
-            let selector = parse_opt(&browser_args, "--selector")
-                .or_else(|| rest.first().cloned())
-                .unwrap_or_default();
-            let text = parse_opt(&browser_args, "--text")
-                .or_else(|| rest.get(1).cloned())
-                .unwrap_or_default();
-            let payload = browser_call(client, ws, Some(sid), "browser.fill", {
-                let mut p = Map::new();
-                p.insert("selector".to_string(), Value::String(selector));
-                p.insert("text".to_string(), Value::String(text));
-                p
-            })
-            .await?;
-            if parse_flag(&browser_args, "--snapshot-after") {
+            let p = browser_action_params(&sub, &options, &rest)?;
+            let payload = browser_call(client, ws, Some(sid), "browser.fill", p).await?;
+            if options.flag("--snapshot-after") {
                 let snap =
                     browser_call(client, ws, Some(sid), "browser.snapshot", Map::new()).await?;
                 if local_json {
@@ -4495,15 +4592,12 @@ async fn run_browser(
                 "styles" => "browser.get.styles".to_string(),
                 other => bail!("Unsupported browser get subcommand: {}", other),
             };
-            let selector = rest
-                .get(1)
-                .cloned()
-                .or_else(|| parse_opt(&browser_args, "--selector"));
+            let selector = rest.get(1).cloned().or_else(|| options.value("--selector"));
             let mut p = Map::new();
             if let Some(selector) = selector {
                 p.insert("selector".to_string(), Value::String(selector));
             }
-            let named = |option: &str| parse_opt(&browser_args, option).or(rest.get(2).cloned());
+            let named = |option: &str| options.value(option).or(rest.get(2).cloned());
             if let Some(attr) = named("--attr").filter(|_| get_verb == "attr") {
                 p.insert("name".to_string(), Value::String(attr));
             }
@@ -4529,18 +4623,10 @@ async fn run_browser(
                 _ => bail!("Unsupported browser cookies subcommand: {}", op),
             };
             let mut p = Map::new();
-            if let Some(name) = rest
-                .get(1)
-                .cloned()
-                .or_else(|| parse_opt(&browser_args, "--name"))
-            {
+            if let Some(name) = rest.get(1).cloned().or_else(|| options.value("--name")) {
                 p.insert("name".to_string(), Value::String(name));
             }
-            if let Some(value) = rest
-                .get(2)
-                .cloned()
-                .or_else(|| parse_opt(&browser_args, "--value"))
-            {
+            if let Some(value) = rest.get(2).cloned().or_else(|| options.value("--value")) {
                 p.insert("value".to_string(), Value::String(value));
             }
             let payload = browser_call(client, ws, Some(sid), method, p).await?;
@@ -4714,7 +4800,7 @@ async fn run_browser(
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser {} requires a surface", sub))?;
             let method = format!("browser.{}", sub.replace('-', "_"));
-            let p = browser_action_params(&sub, &browser_args, &rest)?;
+            let p = browser_action_params(&sub, &options, &rest)?;
             let payload = browser_call(client, ws, Some(sid), &method, p).await?;
             CommandOutput::Json(payload)
         }
@@ -7666,23 +7752,62 @@ mod new_pane_tests {
         ] {
             let words: Vec<&str> = line.split(' ').collect();
             let parsed = parse_browser_invocation(&args(&words), false).expect(line);
-            let params =
-                browser_action_params(&parsed.subcommand, &parsed.browser_args, &parsed.rest)
-                    .expect(line);
+            let params = browser_action_params(&parsed.subcommand, &parsed.options, &parsed.rest)
+                .expect(line);
             assert_eq!(Value::Object(params), expected, "{line}");
         }
         for (sub, rest) in [("press", vec![]), ("type", args(&["#name"]))] {
-            assert!(browser_action_params(sub, &[], &rest).is_err(), "{sub}");
+            let none = BrowserOptions::default();
+            assert!(browser_action_params(sub, &none, &rest).is_err(), "{sub}");
         }
-        assert!(browser_action_params("scroll", &args(&["--dy", "far"]), &[]).is_err());
+        let far = parse_browser_invocation(&args(&["scroll", "--dy", "far"]), false).unwrap();
+        assert!(browser_action_params("scroll", &far.options, &[]).is_err());
 
         let wait = args(&["wait", "--url", "/done", "--timeout-ms", "500"]);
         let parsed = parse_browser_invocation(&wait, false).unwrap();
         assert_eq!(
-            Value::Object(browser_wait_params(&parsed.browser_args, &parsed.rest).unwrap()),
+            Value::Object(browser_wait_params(&parsed.options, &parsed.rest).unwrap()),
             json!({"url_contains": "/done", "timeout_ms": 500})
         );
-        assert!(browser_wait_params(&args(&["--timeout-ms", "soon"]), &[]).is_err());
+        let soon = parse_browser_invocation(&args(&["wait", "--timeout-ms", "soon"]), false);
+        assert!(browser_wait_params(&soon.unwrap().options, &[]).is_err());
+    }
+
+    #[test]
+    fn browser_text_is_never_taken_for_an_option_or_dropped() {
+        for words in [
+            vec!["fill", "#n", "--", "--name"],
+            vec!["fill", "--selector", "#n", "--", "--name"],
+            vec!["fill", "#n", "--text", "--name"],
+            vec!["fill", "#n", "--text=--name"],
+        ] {
+            let parsed = parse_browser_invocation(&args(&words), false).unwrap();
+            let params = browser_action_params("fill", &parsed.options, &parsed.rest).unwrap();
+            let expected = json!({"selector": "#n", "text": "--name"});
+            assert_eq!(Value::Object(params), expected, "{words:?}");
+        }
+        let negative = parse_browser_invocation(&args(&["type", "#n", "-5"]), false).unwrap();
+        assert_eq!(negative.rest, ["#n", "-5"]);
+        for words in [
+            vec!["fill", "#n", "--text"],
+            vec!["fill", "#n", "--name"],
+            vec!["fill", "#n", "two", "words"],
+            vec!["click", "#b", "--bogus"],
+            vec!["wait", "--load", "complete"],
+            vec!["snapshot", "--interactive=no"],
+        ] {
+            let parsed = parse_browser_invocation(&args(&words), false);
+            assert!(parsed.is_err(), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn page_messages_cannot_control_the_terminal() {
+        let entries = [json!({"level": "log", "text": "a\u{1b}]0;title\u{7}\tb\nc\u{9b}"})];
+        assert_eq!(
+            browser_log_text(&entries),
+            "[log] a\u{fffd}]0;title\u{fffd}\tb\nc\u{fffd}"
+        );
     }
 
     #[test]
