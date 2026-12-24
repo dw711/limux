@@ -110,6 +110,7 @@ Most defaults use `Ctrl+Alt`, so plain `Ctrl` editing keys still reach the progr
 
 | Shortcut | Action |
 |---|---|
+| `Ctrl+Shift+P` | Command palette |
 | `Ctrl+Alt+U` | Next unread terminal |
 | `Ctrl+Alt+O` | Most recent workspace |
 | `Ctrl+Alt+1-9` | Workspace 1-8, or last (9) |

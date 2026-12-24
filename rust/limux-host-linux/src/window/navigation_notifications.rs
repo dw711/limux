@@ -513,6 +513,8 @@ pub(super) fn sync_workspace_unread(state: &State, ws_id: &str) {
     if let Some(workspace) = s.workspaces.iter().find(|workspace| workspace.id == ws_id) {
         set_workspace_unread_visual(workspace, has_unread(workspace_unread, tab_unread));
     }
+    drop(s);
+    notification_panel::sync_read_state(state);
 }
 
 pub(super) fn clear_visible_tab_unread(state: &State, ws_id: &str) {
@@ -619,7 +621,7 @@ pub(super) fn mark_workspace_unread_with_message(
         source_focused,
     )
     .then(|| DesktopNotificationRequest {
-        summary: workspace_name,
+        summary: workspace_name.clone(),
         body: message.to_string(),
         sound: notifications.sound,
         target: target.clone(),
@@ -647,6 +649,7 @@ pub(super) fn mark_workspace_unread_with_message(
             }
             drop(s);
             sync_workspace_unread(state, ws_id);
+            notification_panel::record(state, &target, &workspace_name, message);
         }
     }
 

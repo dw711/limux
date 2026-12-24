@@ -2081,3 +2081,214 @@ fn sidebar_branch_follows_the_pane_in_use() {
     pump_until(wait, || branch() == "third");
     assert_eq!(branch(), "third");
 }
+
+// The panel lists what was missed, opens the terminal behind a notification
+// even in another workspace, and gives the focus back when it is dismissed.
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn notification_panel_opens_the_terminal_behind_a_notification() {
+    let wait = std::time::Duration::from_secs(10);
+    let (state, _temp) = held_tab_test_window("dev.limux.NotificationPanelTest");
+    let window = state.borrow().window.clone();
+    pump_until(wait, || window.is_active());
+    let (first_id, first_root) =
+        show_focused_workspace(&state, LayoutNodeState::Pane(PaneState::fallback(None)));
+    let first_tab = pane::active_tab_in_pane(&first_leaf_pane(&first_root)).unwrap();
+    let pane_id = pane::unread_tabs_in_pane(&first_leaf_pane(&first_root))
+        .unwrap()
+        .pane_id;
+    let (second_id, _) =
+        show_focused_workspace(&state, LayoutNodeState::Pane(PaneState::fallback(None)));
+    let active_id = || state.borrow().active_workspace().unwrap().id.clone();
+    assert_eq!(active_id(), second_id);
+
+    let target = DesktopNotificationTarget {
+        workspace_id: first_id.clone(),
+        pane_id: Some(pane_id),
+        tab_id: Some(first_tab),
+    };
+    mark_workspace_unread_with_message(&state, &first_id, "needs input", false, target);
+
+    let host = state.borrow().panel_host.clone();
+    let kind = overlay_panel::PanelKind::Notifications;
+    let focus_before = gtk::prelude::GtkWindowExt::focus(&window);
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    assert!(host.is_open(kind));
+    let list = state
+        .borrow()
+        .notification_content
+        .as_ref()
+        .and_then(|content| content.list.upgrade())
+        .unwrap();
+    assert!(list.row_at_index(0).is_some_and(|row| row.has_focus()));
+    assert!(list.row_at_index(1).is_none());
+
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    assert!(!host.is_open(kind));
+    assert_eq!(
+        gtk::prelude::GtkWindowExt::focus(&window),
+        focus_before,
+        "dismissing the panel gives the focus back"
+    );
+
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    let list = state
+        .borrow()
+        .notification_content
+        .as_ref()
+        .and_then(|content| content.list.upgrade())
+        .unwrap();
+    list.row_at_index(0).unwrap().emit_activate();
+    pump_until(wait, || active_id() == first_id);
+    assert_eq!(active_id(), first_id);
+    assert!(!host.is_open(kind));
+    pump_until(wait, || !pane::workspace_has_unread_tabs(&first_id));
+    assert!(!pane::workspace_has_unread_tabs(&first_id));
+}
+
+// Commands act on the pane that had the focus before the palette opened, and
+// the palette reaches tabs of other workspaces.
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn command_palette_runs_commands_on_the_pane_in_use() {
+    let wait = std::time::Duration::from_secs(10);
+    let (state, _temp) = held_tab_test_window("dev.limux.CommandPaletteTest");
+    let window = state.borrow().window.clone();
+    pump_until(wait, || window.is_active());
+    let (first_id, _) =
+        show_focused_workspace(&state, LayoutNodeState::Pane(PaneState::fallback(None)));
+    state
+        .borrow_mut()
+        .workspaces
+        .iter_mut()
+        .find(|ws| ws.id == first_id)
+        .unwrap()
+        .name = "deployment".to_string();
+    let (second_id, _) =
+        show_focused_workspace(&state, LayoutNodeState::Pane(PaneState::fallback(None)));
+    let host = state.borrow().panel_host.clone();
+    let kind = overlay_panel::PanelKind::CommandPalette;
+    let run = |query: &str| {
+        dispatch_shortcut_command(&state, ShortcutCommand::ToggleCommandPalette);
+        assert!(host.is_open(kind));
+        let mut focus = gtk::prelude::GtkWindowExt::focus(&window);
+        let entry = loop {
+            let widget = focus.expect("the palette entry has the focus");
+            if let Some(entry) = widget.downcast_ref::<gtk::SearchEntry>() {
+                break entry.clone();
+            }
+            focus = widget.parent();
+        };
+        entry.set_text(query);
+        entry.emit_activate();
+        assert!(!host.is_open(kind));
+    };
+    let pane_count = |id: &str| {
+        let s = state.borrow();
+        let workspace = s.workspaces.iter().find(|ws| ws.id == id).unwrap();
+        workspace.split_container.panes().len()
+    };
+
+    run("split right");
+    pump_until(wait, || pane_count(&second_id) == 2);
+    assert_eq!(pane_count(&second_id), 2);
+    assert_eq!(pane_count(&first_id), 1);
+
+    run("deploy");
+    let active_id = || state.borrow().active_workspace().unwrap().id.clone();
+    pump_until(wait, || active_id() == first_id);
+    assert_eq!(active_id(), first_id);
+
+    // Opened from the notifications panel, it replaces that panel.
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleCommandPalette);
+    assert!(host.is_open(kind));
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleCommandPalette);
+    assert!(!host.is_open(kind));
+}
+
+// A tab that moved to another workspace stays reachable after its old workspace
+// closes, and closing terminals takes their unread notifications off the count.
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn notifications_follow_moved_tabs_and_forget_closed_ones() {
+    let wait = std::time::Duration::from_secs(10);
+    let (state, _temp) = held_tab_test_window("dev.limux.NotificationCloseTest");
+    let window = state.borrow().window.clone();
+    pump_until(wait, || window.is_active());
+    let single_pane = || LayoutNodeState::Pane(PaneState::fallback(None));
+    let (moved_from, moved_root) = show_focused_workspace(&state, single_pane());
+    let (closed, closed_root) = show_focused_workspace(&state, single_pane());
+    let (moved_to, _) = show_focused_workspace(&state, single_pane());
+    show_focused_workspace(&state, single_pane());
+
+    let notify = |workspace_id: &str, root: &gtk::Widget| {
+        let pane_widget = first_leaf_pane(root);
+        let tab_id = pane::active_tab_in_pane(&pane_widget).unwrap();
+        let pane_id = pane::unread_tabs_in_pane(&pane_widget).unwrap().pane_id;
+        let target = DesktopNotificationTarget {
+            workspace_id: workspace_id.to_string(),
+            pane_id: Some(pane_id),
+            tab_id: Some(tab_id.clone()),
+        };
+        mark_workspace_unread_with_message(&state, workspace_id, "needs input", false, target);
+        (pane_id, tab_id)
+    };
+    let (pane_id, tab_id) = notify(&moved_from, &moved_root);
+    notify(&closed, &closed_root);
+    let unread = || state.borrow().notification_log.unread_count();
+    assert_eq!(unread(), 2);
+
+    assert!(handle_tab_drop_to_workspace(
+        &state,
+        &moved_to,
+        &format!("{pane_id}:{tab_id}")
+    ));
+    close_workspace_by_id(&state, &moved_from);
+    assert_eq!(unread(), 2, "the moved terminal still waits");
+    close_workspace_by_id(&state, &closed);
+    assert_eq!(unread(), 1, "a closed terminal no longer counts");
+
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    let list = state
+        .borrow()
+        .notification_content
+        .as_ref()
+        .and_then(|content| content.list.upgrade())
+        .unwrap();
+    // Newest first: the closed terminal, then the moved one.
+    assert!(!list.row_at_index(0).unwrap().is_sensitive());
+    let moved_row = list.row_at_index(1).unwrap();
+    assert!(moved_row.is_sensitive());
+    moved_row.emit_activate();
+    let active_id = || state.borrow().active_workspace().unwrap().id.clone();
+    pump_until(wait, || active_id() == moved_to);
+    assert_eq!(active_id(), moved_to);
+}
+
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn a_panel_fits_in_a_window_narrower_than_the_panel() {
+    gtk::init().expect("initialize GTK");
+    let host = overlay_panel::PanelHost::new(&gtk::Label::new(None));
+    let window = gtk::Window::builder()
+        .child(host.widget())
+        .default_width(400)
+        .default_height(300)
+        .build();
+    window.present();
+    let content = gtk::Label::builder()
+        .label("a notification that is much longer than the window is wide ".repeat(4))
+        .wrap(true)
+        .build();
+    host.open(overlay_panel::PanelKind::Notifications, &content, None);
+    let wait = std::time::Duration::from_secs(5);
+    pump_until(wait, || content.width() > 1 && host.widget().width() > 1);
+    let bounds = content.compute_bounds(host.widget()).unwrap();
+    assert!(bounds.x() >= 0.0, "{bounds:?}");
+    assert!(
+        bounds.x() + bounds.width() <= host.widget().width() as f32,
+        "{bounds:?}"
+    );
+    window.close();
+}

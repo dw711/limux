@@ -30,8 +30,11 @@ use crate::split_tree::{self, SplitTreeContainer};
 use crate::workspace_color::{self, WorkspaceColor};
 use crate::workspace_group::{Placement, RowRef, SidebarLayout};
 
+mod command_palette;
 mod gui_hooks;
 mod navigation_notifications;
+mod notification_panel;
+mod overlay_panel;
 mod session_persistence;
 mod sidebar_groups;
 mod workspace_status;
@@ -152,6 +155,12 @@ pub(crate) struct AppState {
     workspace_dragging: Option<String>,
     group_dragging: Option<String>,
     suppress_sidebar_row_selected: bool,
+    /// Shows panels above the window contents.
+    panel_host: Rc<overlay_panel::PanelHost>,
+    notification_log: notification_panel::NotificationLog,
+    notification_button: notification_panel::NotificationButton,
+    /// Contents of the notifications panel while it is open.
+    notification_content: Option<notification_panel::PanelContent>,
     desktop_notification_routes: HashMap<u32, DesktopNotificationRoute>,
     desktop_notification_route_order: VecDeque<u32>,
     desktop_notification_proxy: Option<gio::DBusProxy>,
@@ -1748,6 +1757,46 @@ const BASE_CSS: &str = r#"
 .limux-sidebar-ssh-btn:hover image {
     opacity: 1.0;
 }
+.limux-sidebar-notifications-btn {
+    margin-left: 0;
+}
+.limux-sidebar-notifications-btn.limux-has-unread {
+    color: @window_fg_color;
+}
+.limux-panel-scrim {
+    background-color: rgba(0, 0, 0, 0.25);
+}
+.limux-panel-card {
+    background-color: @popover_bg_color;
+    color: @popover_fg_color;
+    border: 1px solid alpha(@window_fg_color, 0.12);
+    border-radius: 12px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.limux-panel-card:focus {
+    outline: none;
+}
+.limux-panel-header {
+    min-height: 34px;
+    padding: 8px 8px 8px 14px;
+    border-bottom: 1px solid alpha(@window_fg_color, 0.08);
+}
+.limux-palette-header {
+    padding: 10px;
+    border-bottom: 1px solid alpha(@window_fg_color, 0.08);
+}
+.limux-panel-list {
+    background: transparent;
+    padding: 6px;
+}
+.limux-panel-list row {
+    padding: 8px;
+    border-radius: 8px;
+}
+.limux-panel-empty {
+    padding: 28px;
+    color: alpha(@window_fg_color, 0.55);
+}
 .limux-dialog-secondary-btn {
     padding: 4px 8px;
     min-height: 26px;
@@ -2187,14 +2236,20 @@ pub fn build_window(app: &adw::Application) {
     ssh_button.add_css_class("flat");
     ssh_button.add_css_class("limux-sidebar-ssh-btn");
     ssh_button.update_property(&[gtk::accessible::Property::Label("Connect via SSH…")]);
-    sidebar.append(&ssh_button);
+    ssh_button.set_hexpand(true);
+    let notification_button = notification_panel::NotificationButton::new();
+    let sidebar_footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    sidebar_footer.append(&ssh_button);
+    sidebar_footer.append(notification_button.widget());
+    sidebar.append(&sidebar_footer);
 
     let (main_split, sidebar_shell, sidebar_handle) = build_sidebar_split(&sidebar, &stack);
 
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.append(&header);
     vbox.append(&main_split);
-    window.set_content(Some(&vbox));
+    let panel_host = overlay_panel::PanelHost::new(&vbox);
+    window.set_content(Some(panel_host.widget()));
 
     let state: State = Rc::new(RefCell::new(AppState {
         app: app.clone(),
@@ -2248,6 +2303,10 @@ pub fn build_window(app: &adw::Application) {
         workspace_dragging: None,
         group_dragging: None,
         suppress_sidebar_row_selected: false,
+        panel_host,
+        notification_log: notification_panel::NotificationLog::default(),
+        notification_button,
+        notification_content: None,
         desktop_notification_routes: HashMap::new(),
         desktop_notification_route_order: VecDeque::new(),
         desktop_notification_proxy: None,
@@ -2268,11 +2327,17 @@ pub fn build_window(app: &adw::Application) {
     {
         let state = state.clone();
         ssh_button.connect_clicked(move |_| {
-            let state = state.clone();
-            let parent = state.borrow().window.clone();
-            crate::ssh_dialog::show(&parent, move |target, persistence| {
-                connect_ssh_target(&state, target, persistence);
-            });
+            show_ssh_dialog(&state);
+        });
+    }
+
+    {
+        let weak_state = Rc::downgrade(&state);
+        let button = state.borrow().notification_button.widget().clone();
+        button.connect_clicked(move |_| {
+            if let Some(state) = weak_state.upgrade() {
+                notification_panel::toggle(&state);
+            }
         });
     }
 
@@ -3166,8 +3231,27 @@ fn shortcut_match_from_key_press(
         })
 }
 
+fn show_ssh_dialog(state: &State) {
+    let state = state.clone();
+    let parent = state.borrow().window.clone();
+    crate::ssh_dialog::show(&parent, move |target, persistence| {
+        connect_ssh_target(&state, target, persistence);
+    });
+}
+
 fn dispatch_shortcut_command(state: &State, command: ShortcutCommand) -> bool {
+    if command == ShortcutCommand::ToggleCommandPalette {
+        command_palette::toggle(state);
+        return true;
+    }
+    if command == ShortcutCommand::ToggleNotifications {
+        notification_panel::toggle(state);
+        return true;
+    }
+    // Every other command is about what is under an open panel.
+    overlay_panel::close_open_panel(state);
     match command {
+        ShortcutCommand::ToggleNotifications | ShortcutCommand::ToggleCommandPalette => true,
         ShortcutCommand::NewWorkspace => {
             add_workspace_from_gui(state);
             true
@@ -8664,6 +8748,7 @@ fn close_workspace_by_id_internal(
         split_container.retire_panes();
         crate::terminal::remove_from_stack_after_repaint(&ws.root);
         apply_top_bar_mode(state);
+        notification_panel::sync_closed_terminals(state);
         if persist {
             request_session_save(state);
         }
@@ -8711,6 +8796,7 @@ fn close_workspace_by_id_internal(
     // Refresh group counts, and show the new active row if it is collapsed.
     sidebar_groups::sync_sidebar(state);
     apply_top_bar_mode(state);
+    notification_panel::sync_closed_terminals(state);
     if persist {
         request_session_save(state);
     }

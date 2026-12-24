@@ -13,9 +13,15 @@ Under each workspace, the sidebar shows a git branch and the TCP ports that prog
 
 Limux saves workspaces, layouts, and tabs, and restores them the next time it starts. When you switch back to a workspace, you return to the pane you last used there, with its active tab.
 
+## Command palette
+
+`Ctrl+Shift+P` opens a searchable list of workspaces, tabs, and commands with their shortcuts. Type parts of a name in any order, move with the arrow keys, and press Enter. It lists only the commands that work in the focused tab. Escape closes it.
+
 ## Finding the terminal that needs you
 
 A notification marks the tab, the workspace row, and the top bar. `Ctrl+Alt+U` goes to the next unread terminal and `Ctrl+Alt+Shift+U` to the previous one. They work across workspaces and collapsed groups.
+
+The bell at the bottom of the sidebar, or `Ctrl+Alt+Shift+I`, lists the notifications from terminals you were not looking at, newest first. Select one to go to its terminal. **Mark all read** clears every unread mark, and **Clear** also empties the list. The list holds up to 200 notifications and is not kept after a restart.
 
 Background tabs show a spinner for five seconds after they receive output, including animated titles from tools such as Codex and output in renamed tabs. Cursor blinking and scrolling alone do not count as output. Viewing a tab clears its activity. Leaving it does not start the spinner again until new output arrives. A notification dot replaces the spinner until you read the notification.
 
