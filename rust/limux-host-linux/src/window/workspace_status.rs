@@ -1,5 +1,6 @@
 //! Sidebar status line: git branch and listening ports of each workspace.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,17 +12,22 @@ use gtk4 as gtk;
 
 use super::{State, Workspace};
 use crate::pane;
-use crate::workspace_probe::{self, ProbeRequest, WorkspaceStatus};
+use crate::workspace_probe::{self, TabProcesses};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// Ports beyond this many are only listed in the tooltip.
-const MAX_VISIBLE_PORTS: usize = 3;
+const MAX_VISIBLE_PORTS: usize = 2;
+/// Room kept for the branch when the row is narrow; fits a short commit.
+const MIN_BRANCH_CHARS: i32 = 8;
 
 /// The status line widgets of one sidebar row.
 pub(super) struct StatusLine {
     container: gtk::Box,
     branch: gtk::Label,
     ports: gtk::Label,
+    /// Set while a branch lookup runs. A lookup stuck on a hung network mount
+    /// then holds up only its own workspace, with a single worker thread.
+    branch_lookup_running: Rc<Cell<bool>>,
 }
 
 impl StatusLine {
@@ -30,10 +36,15 @@ impl StatusLine {
         let branch = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
+            .width_chars(MIN_BRANCH_CHARS)
             .visible(false)
             .build();
         branch.add_css_class("limux-ws-branch");
-        let ports = gtk::Label::builder().xalign(0.0).visible(false).build();
+        let ports = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .visible(false)
+            .build();
         ports.add_css_class("limux-ws-ports");
 
         let container = gtk::Box::builder()
@@ -51,19 +62,28 @@ impl StatusLine {
             container,
             branch,
             ports,
+            branch_lookup_running: Rc::new(Cell::new(false)),
         }
     }
 
-    fn show(&self, status: &WorkspaceStatus) {
-        let branch = status.branch.as_deref();
+    fn show_branch(&self, branch: Option<&str>) {
         set_label(&self.branch, branch.unwrap_or_default(), branch);
-        set_label(
-            &self.ports,
-            &ports_text(&status.ports),
-            Some(&ports_tooltip(&status.ports)),
-        );
+        self.sync_visible();
+    }
+
+    #[cfg(test)]
+    pub(super) fn branch_text(&self) -> String {
+        self.branch.label().to_string()
+    }
+
+    fn show_ports(&self, ports: &BTreeSet<u16>) {
+        set_label(&self.ports, &ports_text(ports), Some(&ports_tooltip(ports)));
+        self.sync_visible();
+    }
+
+    fn sync_visible(&self) {
         self.container
-            .set_visible(branch.is_some() || !status.ports.is_empty());
+            .set_visible(self.branch.get_visible() || self.ports.get_visible());
     }
 }
 
@@ -103,18 +123,17 @@ pub(super) fn start(state: &State) {
     let state = Rc::downgrade(state);
     glib::MainContext::default().spawn_local(async move {
         loop {
-            let Some(requests) = state.upgrade().map(|state| probe_requests(&state)) else {
+            let Some(wanted) = state.upgrade().map(|state| is_wanted(&state)) else {
                 return;
             };
-            // Awaiting the worker keeps a slow filesystem from piling up probes.
-            if !requests.is_empty() {
-                let result =
-                    gtk::gio::spawn_blocking(move || workspace_probe::probe(requests)).await;
+            if wanted {
+                let tabs = gtk::gio::spawn_blocking(workspace_probe::tab_processes).await;
                 let Some(state) = state.upgrade() else {
                     return;
                 };
-                if let Ok(statuses) = result {
-                    apply(&state, &statuses);
+                // The setting may have been turned off in the meantime.
+                if let (Ok(tabs), true) = (tabs, is_wanted(&state)) {
+                    refresh(&state, &tabs);
                 }
             }
             glib::timeout_future(REFRESH_INTERVAL).await;
@@ -122,57 +141,89 @@ pub(super) fn start(state: &State) {
     });
 }
 
-fn enabled(state: &State) -> bool {
+/// False while the status lines are off or nobody can see the sidebar.
+fn is_wanted(state: &State) -> bool {
     let app_state = state.borrow();
     let enabled = app_state.config.borrow().appearance.show_workspace_status;
-    enabled
+    enabled && app_state.sidebar_list.is_mapped()
 }
 
-/// Empty while the status lines are off or nobody can see the sidebar.
-fn probe_requests(state: &State) -> Vec<ProbeRequest> {
-    if !enabled(state) {
-        return Vec::new();
-    }
+fn refresh(state: &State, tabs: &HashMap<String, TabProcesses>) {
     let app_state = state.borrow();
-    if !app_state.sidebar_list.is_mapped() {
-        return Vec::new();
-    }
-    app_state.workspaces.iter().map(probe_request).collect()
-}
+    for workspace in &app_state.workspaces {
+        let ports = workspace
+            .split_container
+            .panes()
+            .iter()
+            .flat_map(pane::tab_ids_in_pane)
+            .filter_map(|tab_id| tabs.get(&tab_id))
+            .flat_map(|tab| tab.ports.iter().copied())
+            .collect();
+        workspace.status_line.show_ports(&ports);
 
-fn probe_request(workspace: &Workspace) -> ProbeRequest {
-    let panes = workspace.split_container.panes();
-    // The directory of an SSH terminal is a path on the other machine.
-    let is_remote = panes
-        .iter()
-        .any(|pane| pane::active_terminal_ssh_for_widget(pane).is_some());
-    let directory = (!is_remote)
-        .then(|| {
-            workspace
-                .cwd
-                .borrow()
-                .clone()
-                .or_else(|| workspace.folder_path.clone())
-        })
-        .flatten()
-        .map(PathBuf::from);
-    ProbeRequest {
-        workspace_id: workspace.id.clone(),
-        directory,
-        tab_ids: panes.iter().flat_map(pane::tab_ids_in_pane).collect(),
-    }
-}
-
-fn apply(state: &State, statuses: &HashMap<String, WorkspaceStatus>) {
-    // The setting may have been turned off while the probe ran.
-    if !enabled(state) {
-        return;
-    }
-    for workspace in &state.borrow().workspaces {
-        if let Some(status) = statuses.get(&workspace.id) {
-            workspace.status_line.show(status);
+        let current_pane = app_state
+            .current_pane_by_workspace
+            .get(&workspace.id)
+            .copied();
+        match workspace_directory(workspace, current_pane, tabs) {
+            Some(directory) => look_up_branch(state, workspace, directory),
+            None => workspace.status_line.show_branch(None),
         }
     }
+}
+
+/// The local directory the workspace is being used in: that of the active tab
+/// in the pane that has, or last had, the focus.
+fn workspace_directory(
+    workspace: &Workspace,
+    current_pane: Option<u32>,
+    tabs: &HashMap<String, TabProcesses>,
+) -> Option<PathBuf> {
+    let pane_widget = current_pane
+        .and_then(|pane_id| pane::pane_widget_for_workspace(&workspace.id, pane_id))
+        .unwrap_or_else(|| workspace.split_container.shown_pane());
+    // The directory of an SSH terminal is on the other machine.
+    if pane::active_terminal_ssh_for_widget(&pane_widget).is_some() {
+        return None;
+    }
+    let tab_id = pane::active_tab_in_pane(&pane_widget);
+    tab_id
+        .as_ref()
+        .and_then(|tab_id| tabs.get(tab_id)?.directory.clone())
+        .or_else(|| {
+            pane::tab_working_directory(&pane_widget, tab_id.as_deref()?).map(PathBuf::from)
+        })
+        // Browser tabs, and terminals that have not started yet.
+        .or_else(|| workspace.cwd.borrow().clone().map(PathBuf::from))
+        .or_else(|| workspace.folder_path.clone().map(PathBuf::from))
+}
+
+fn look_up_branch(state: &State, workspace: &Workspace, directory: PathBuf) {
+    let running = workspace.status_line.branch_lookup_running.clone();
+    if running.replace(true) {
+        return;
+    }
+    let state = Rc::downgrade(state);
+    let workspace_id = workspace.id.clone();
+    glib::MainContext::default().spawn_local(async move {
+        let branch =
+            gtk::gio::spawn_blocking(move || workspace_probe::git_branch(&directory)).await;
+        running.set(false);
+        let (Some(state), Ok(branch)) = (state.upgrade(), branch) else {
+            return;
+        };
+        if !is_wanted(&state) {
+            return;
+        }
+        let app_state = state.borrow();
+        if let Some(workspace) = app_state
+            .workspaces
+            .iter()
+            .find(|workspace| workspace.id == workspace_id)
+        {
+            workspace.status_line.show_branch(branch.as_deref());
+        }
+    });
 }
 
 /// Hide the lines at once when they are turned off; the next refresh fills
@@ -182,7 +233,8 @@ pub(super) fn sync_visibility(state: &State, show_workspace_status: bool) {
         return;
     }
     for workspace in &state.borrow().workspaces {
-        workspace.status_line.show(&WorkspaceStatus::default());
+        workspace.status_line.show_branch(None);
+        workspace.status_line.show_ports(&BTreeSet::new());
     }
 }
 
@@ -193,7 +245,7 @@ mod tests {
     #[test]
     fn extra_ports_are_counted_and_listed_in_the_tooltip() {
         let ports = BTreeSet::from([3000, 5173, 8080, 9229, 9230]);
-        assert_eq!(ports_text(&ports), ":3000 :5173 :8080 +2");
+        assert_eq!(ports_text(&ports), ":3000 :5173 +3");
         assert_eq!(
             ports_tooltip(&ports),
             "Listening on 3000, 5173, 8080, 9229, 9230"
@@ -213,15 +265,14 @@ mod tests {
         let line = StatusLine::append_to(&row);
         assert_eq!(height(), bare);
 
-        line.show(&WorkspaceStatus {
-            branch: Some("main".to_string()),
-            ports: BTreeSet::from([3000]),
-        });
+        line.show_branch(Some("main"));
+        line.show_ports(&BTreeSet::from([3000]));
         assert!(height() > bare);
         assert_eq!(line.branch.label(), "main");
         assert_eq!(line.ports.label(), ":3000");
 
-        line.show(&WorkspaceStatus::default());
+        line.show_branch(None);
+        line.show_ports(&BTreeSet::new());
         assert_eq!(height(), bare);
     }
 }

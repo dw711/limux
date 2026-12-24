@@ -2034,3 +2034,50 @@ fn directional_focus_reaches_a_pane_without_a_terminal() {
     let window = state.borrow().window.clone();
     window.close();
 }
+
+// With panes in different repositories, the sidebar names the branch of the
+// one in use, also while a command that changed directory first is running.
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn sidebar_branch_follows_the_pane_in_use() {
+    let wait = std::time::Duration::from_secs(10);
+    let (state, temp) = held_tab_test_window("dev.limux.SidebarBranchTest");
+    let window = state.borrow().window.clone();
+    pump_until(wait, || window.is_active());
+    let repository = |name: &str| {
+        let path = temp.path().join(name);
+        std::fs::create_dir_all(path.join(".git")).unwrap();
+        std::fs::write(path.join(".git/HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let (left, right, third) = (repository("left"), repository("right"), repository("third"));
+    let pane_in = |path: &str| Box::new(LayoutNodeState::Pane(PaneState::fallback(Some(path))));
+    let (ws_id, root) = show_focused_workspace(
+        &state,
+        LayoutNodeState::Split(crate::layout_state::SplitState {
+            orientation: crate::layout_state::SplitOrientation::Horizontal,
+            ratio: 0.5,
+            start: pane_in(&left),
+            end: pane_in(&right),
+        }),
+    );
+    let branch = || {
+        let s = state.borrow();
+        let workspace = s.workspaces.iter().find(|ws| ws.id == ws_id).unwrap();
+        workspace.status_line.branch_text()
+    };
+    let start = find_leaf_pane(&root, gtk::Orientation::Horizontal, true);
+    let end = find_leaf_pane(&root, gtk::Orientation::Horizontal, false);
+    for (pane_widget, expected) in [(&start, "left"), (&end, "right"), (&start, "left")] {
+        assert!(pane::focus_active_tab_in_pane(pane_widget));
+        pump_until(wait, || branch() == expected);
+        assert_eq!(branch(), expected);
+    }
+
+    let tab_id = pane::active_tab_in_pane(&start).unwrap();
+    let terminal =
+        pane::terminal_handle_by_tab_id_in_workspaces(&tab_id, |id| id == ws_id).unwrap();
+    assert!(terminal.send_text(&format!("cd {third} && sleep 30\n")));
+    pump_until(wait, || branch() == "third");
+    assert_eq!(branch(), "third");
+}

@@ -497,6 +497,7 @@ command -v xdotool >/dev/null || {
 for regression in \
   shortcut_config::tests::default_shortcuts_work_on_other_layouts \
   window::pane_close_tests::inline_rename_commit_returns_the_focus_to_the_workspace \
+  window::pane_close_tests::sidebar_branch_follows_the_pane_in_use \
   window::pane_close_tests::passive_rename_focus_restore_preserves_manual_tab_unread \
   window::pane_close_tests::a_quick_failure_in_a_late_started_terminal_is_held \
   keybind_editor::tests::recording_takes_the_key_before_the_application_shortcut_runs \

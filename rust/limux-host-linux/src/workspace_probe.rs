@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Set by Limux in every terminal and inherited by what runs in it. The tab is
@@ -13,48 +15,50 @@ const TAB_ENV_PREFIX: &[u8] = b"LIMUX_TAB_ID=";
 const TCP_LISTEN: &str = "0A";
 const SHORT_COMMIT_LEN: usize = 7;
 
-/// What to look up for one workspace.
-#[derive(Debug, Clone)]
-pub struct ProbeRequest {
-    pub workspace_id: String,
-    /// Local directory to resolve a branch from; `None` skips the branch.
-    pub directory: Option<PathBuf>,
-    pub tab_ids: Vec<String>,
-}
+/// Longer HEAD and `.git` files are not something git writes.
+const MAX_GIT_FILE_LEN: u64 = 4096;
 
+/// What the processes of one tab say about it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorkspaceStatus {
-    pub branch: Option<String>,
+pub struct TabProcesses {
+    /// Directory of the program in the foreground of the terminal. Unlike the
+    /// directory a shell reports at its prompt, it is right while a command
+    /// such as `cd project && claude` runs.
+    pub directory: Option<PathBuf>,
     pub ports: BTreeSet<u16>,
 }
 
-/// Look up every workspace, keyed by workspace id.
-pub fn probe(requests: Vec<ProbeRequest>) -> HashMap<String, WorkspaceStatus> {
-    let mut ports = listening_ports_by_tab(Path::new("/proc"));
-    requests
-        .into_iter()
-        .map(|request| {
-            let status = WorkspaceStatus {
-                branch: request.directory.as_deref().and_then(git_branch),
-                ports: request
-                    .tab_ids
-                    .iter()
-                    .filter_map(|tab_id| ports.remove(tab_id))
-                    .flatten()
-                    .collect(),
-            };
-            (request.workspace_id, status)
-        })
-        .collect()
+/// Look up every tab of this process that still has processes, by tab id.
+pub fn tab_processes() -> HashMap<String, TabProcesses> {
+    scan_processes(Path::new("/proc"), std::process::id())
 }
 
 /// The checked-out branch of the repository containing `directory`, or a short
 /// commit when HEAD is detached.
-fn git_branch(directory: &Path) -> Option<String> {
+pub fn git_branch(directory: &Path) -> Option<String> {
     let git_dir = directory
         .ancestors()
         .find_map(|ancestor| resolve_git_dir(&ancestor.join(".git")))?;
-    parse_head(&fs::read_to_string(git_dir.join("HEAD")).ok()?)
+    parse_head(&read_git_file(&git_dir.join("HEAD"))?)
+}
+
+/// Read a small regular file. Anything else, such as a FIFO, could block for
+/// good; opening without blocking and checking the open file leaves no gap in
+/// which the path could change.
+fn read_git_file(path: &Path) -> Option<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut contents = String::new();
+    file.take(MAX_GIT_FILE_LEN)
+        .read_to_string(&mut contents)
+        .ok()?;
+    Some(contents)
 }
 
 /// `.git` is a directory in a normal clone, and a file that names the real
@@ -67,10 +71,7 @@ fn resolve_git_dir(dot_git: &Path) -> Option<PathBuf> {
             .is_file()
             .then(|| dot_git.to_path_buf());
     }
-    if !metadata.is_file() {
-        return None;
-    }
-    let contents = fs::read_to_string(dot_git).ok()?;
+    let contents = read_git_file(dot_git)?;
     let target = contents.strip_prefix("gitdir:")?.trim();
     // `join` keeps an absolute target as it is.
     Some(dot_git.parent()?.join(target))
@@ -88,17 +89,8 @@ fn parse_head(head: &str) -> Option<String> {
     is_commit.then(|| head[..SHORT_COMMIT_LEN].to_string())
 }
 
-fn listening_ports_by_tab(proc_root: &Path) -> HashMap<String, BTreeSet<u16>> {
-    let mut result: HashMap<String, BTreeSet<u16>> = HashMap::new();
-    let sockets: HashMap<u64, u16> = ["net/tcp", "net/tcp6"]
-        .iter()
-        .filter_map(|table| fs::read_to_string(proc_root.join(table)).ok())
-        .flat_map(|table| parse_listening_sockets(&table))
-        .collect();
-    if sockets.is_empty() {
-        return result;
-    }
-
+fn scan_processes(proc_root: &Path, host_pid: u32) -> HashMap<String, TabProcesses> {
+    let mut result: HashMap<String, TabProcesses> = HashMap::new();
     let Ok(entries) = fs::read_dir(proc_root) else {
         return result;
     };
@@ -114,6 +106,28 @@ fn listening_ports_by_tab(proc_root: &Path) -> HashMap<String, BTreeSet<u16>> {
         return result;
     }
 
+    // Limux starts the command of each terminal itself, so its own children
+    // are the ones whose terminal is the tab's.
+    for (&pid, tab_id) in &tabs {
+        let Some(stat) = ProcessStat::read(proc_root, pid) else {
+            continue;
+        };
+        if stat.parent == host_pid {
+            let directory = stat
+                .foreground_group
+                .and_then(|leader| fs::read_link(proc_root.join(format!("{leader}/cwd"))).ok());
+            result.entry(tab_id.clone()).or_default().directory = directory;
+        }
+    }
+
+    let sockets: HashMap<u64, u16> = ["net/tcp", "net/tcp6"]
+        .iter()
+        .filter_map(|table| fs::read_to_string(proc_root.join(table)).ok())
+        .flat_map(|table| parse_listening_sockets(&table))
+        .collect();
+    if sockets.is_empty() {
+        return result;
+    }
     for pid in pids {
         let Some(tab_id) = owning_tab(proc_root, pid, &tabs) else {
             continue;
@@ -127,7 +141,8 @@ fn listening_ports_by_tab(proc_root: &Path) -> HashMap<String, BTreeSet<u16>> {
                 .and_then(|target| socket_inode(target.to_str()?))
                 .and_then(|inode| sockets.get(&inode));
             if let Some(&port) = port {
-                result.entry(tab_id.to_string()).or_default().insert(port);
+                let tab = result.entry(tab_id.to_string()).or_default();
+                tab.ports.insert(port);
             }
         }
     }
@@ -177,16 +192,31 @@ fn owning_tab<'a>(proc_root: &Path, pid: u32, tabs: &'a HashMap<u32, String>) ->
         if let Some(tab_id) = tabs.get(&current) {
             return Some(tab_id);
         }
-        current = parent_pid(proc_root, current).filter(|&parent| parent > 1)?;
+        current = ProcessStat::read(proc_root, current)
+            .map(|stat| stat.parent)
+            .filter(|&parent| parent > 1)?;
     }
     None
 }
 
-fn parent_pid(proc_root: &Path, pid: u32) -> Option<u32> {
-    let stat = fs::read_to_string(proc_root.join(format!("{pid}/stat"))).ok()?;
-    // The command name is in parentheses and may itself contain spaces or ')'.
-    let (_, after_name) = stat.rsplit_once(')')?;
-    after_name.split_ascii_whitespace().nth(1)?.parse().ok()
+struct ProcessStat {
+    parent: u32,
+    /// Process group in the foreground of the process's terminal, if any.
+    foreground_group: Option<u32>,
+}
+
+impl ProcessStat {
+    fn read(proc_root: &Path, pid: u32) -> Option<Self> {
+        let stat = fs::read_to_string(proc_root.join(format!("{pid}/stat"))).ok()?;
+        // The command name is in parentheses and may contain spaces or ')'.
+        let (_, after_name) = stat.rsplit_once(')')?;
+        let fields: Vec<&str> = after_name.split_ascii_whitespace().collect();
+        Some(Self {
+            parent: fields.get(1)?.parse().ok()?,
+            // -1 without a terminal, which does not parse as unsigned.
+            foreground_group: fields.get(5).and_then(|group| group.parse().ok()),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -239,6 +269,39 @@ mod tests {
     }
 
     #[test]
+    fn git_files_that_would_block_or_are_oversized_are_ignored() {
+        let dir = TempDir::new().expect("temp dir");
+        let fifo = |path: &Path| {
+            fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            let path = std::ffi::CString::new(path.to_str().expect("utf-8")).expect("path");
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        };
+        fifo(&dir.path().join("target/HEAD"));
+        write(&dir.path().join("pointer/.git"), "gitdir: ../target\n");
+        fifo(&dir.path().join("pipe/.git"));
+        write(
+            &dir.path().join("large/.git/HEAD"),
+            "a".repeat(MAX_GIT_FILE_LEN as usize * 2),
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let root = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            for name in ["pointer", "pipe"] {
+                let _ = sender.send(git_branch(&root.join(name)));
+            }
+            let _ = sender.send(read_git_file(&root.join("large/.git/HEAD")));
+        });
+        let next = || {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the lookup must not block")
+        };
+        assert_eq!(next(), None);
+        assert_eq!(next(), None);
+        assert_eq!(next().expect("capped read").len() as u64, MAX_GIT_FILE_LEN);
+    }
+
+    #[test]
     fn only_listening_sockets_are_parsed() {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
             0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0 100 0 0 10 0\n\
@@ -260,20 +323,34 @@ mod tests {
         let process = |pid: u32, parent: u32, environ: &str, inode: u32| {
             let root = proc_root.join(pid.to_string());
             write(&root.join("environ"), environ);
-            write(&root.join("stat"), format!("{pid} (a ) b) S {parent} 0"));
+            write(
+                &root.join("stat"),
+                format!("{pid} (a ) b) S {parent} 0 0 0 11 0"),
+            );
+            symlink(format!("/work/{pid}"), root.join("cwd")).expect("cwd link");
             fs::create_dir_all(root.join("fd")).expect("fd dir");
             symlink(format!("socket:[{inode}]"), root.join("fd/3")).expect("fd link");
         };
-        process(10, 1, "HOME=/x\0LIMUX_TAB_ID=tab-a\0", 1);
+        process(10, 5, "HOME=/x\0LIMUX_TAB_ID=tab-a\0", 1);
         // Environment lost: attributed through its parent.
         process(11, 10, "", 2);
         // Unrelated to Limux.
         process(12, 1, "HOME=/x\0", 3);
 
-        let ports = listening_ports_by_tab(proc_root);
+        // Started from a tab but outlived its shell: a port, no directory.
+        process(13, 1, "LIMUX_TAB_ID=tab-b\0", 3);
 
-        assert_eq!(ports.len(), 1);
-        assert_eq!(ports["tab-a"], BTreeSet::from([3000, 8080]));
+        let tabs = scan_processes(proc_root, 5);
+
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs["tab-a"].ports, BTreeSet::from([3000, 8080]));
+        assert_eq!(
+            tabs["tab-a"].directory.as_deref(),
+            Some(Path::new("/work/11")),
+            "the foreground program names the directory, not the first process"
+        );
+        assert_eq!(tabs["tab-b"].ports, BTreeSet::from([22]));
+        assert_eq!(tabs["tab-b"].directory, None);
     }
 
     #[test]
@@ -290,7 +367,7 @@ mod tests {
         std::io::Read::read_exact(child.stdout.as_mut().expect("stdout"), &mut ready)
             .expect("shell starts");
         let tab = tab_id_from_environ(Path::new("/proc"), child.id());
-        let parent = parent_pid(Path::new("/proc"), child.id());
+        let parent = ProcessStat::read(Path::new("/proc"), child.id()).map(|stat| stat.parent);
         drop(child.stdin.take());
         child.wait().expect("wait for shell");
 
