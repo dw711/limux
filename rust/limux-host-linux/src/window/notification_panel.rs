@@ -57,6 +57,7 @@ impl NotificationLog {
     /// stays read when its terminal calls again. Returns whether any changed.
     fn mark_read_except(
         &mut self,
+        open_tabs: &HashSet<String>,
         unread_tabs: &HashSet<String>,
         unread_workspaces: &HashSet<String>,
     ) -> bool {
@@ -64,6 +65,7 @@ impl NotificationLog {
         for entry in self.entries.iter_mut().filter(|entry| entry.unread) {
             let still_unread = match &entry.tab_id {
                 Some(tab_id) if unread_tabs.contains(tab_id) => true,
+                Some(tab_id) if !open_tabs.contains(tab_id) => false,
                 // Also covers a tab that could not be marked itself.
                 _ => unread_workspaces.contains(&entry.workspace_id),
             };
@@ -75,7 +77,7 @@ impl NotificationLog {
         changed
     }
 
-    fn unread_count(&self) -> usize {
+    pub(super) fn unread_count(&self) -> usize {
         self.entries.iter().filter(|entry| entry.unread).count()
     }
 }
@@ -152,6 +154,17 @@ pub(super) fn record(
     refresh(state);
 }
 
+/// Follow a workspace or pane that was closed.
+pub(super) fn sync_closed_terminals(state: &State) {
+    sync_read_state(state);
+    // What is left of the log can have become unreachable.
+    refresh(state);
+}
+
+fn open_tabs<'a>(panes: impl IntoIterator<Item = &'a gtk::Widget>) -> HashSet<String> {
+    panes.into_iter().flat_map(pane::tab_ids_in_pane).collect()
+}
+
 /// Mark the entries read whose terminal or workspace no longer is unread.
 pub(super) fn sync_read_state(state: &State) {
     if state.borrow().notification_log.unread_count() == 0 {
@@ -177,10 +190,11 @@ pub(super) fn sync_read_state(state: &State) {
         .filter_map(pane::unread_tabs_in_pane)
         .flat_map(|pane| pane.unread.into_iter().map(|(_, tab_id)| tab_id))
         .collect();
-    let changed = state
-        .borrow_mut()
-        .notification_log
-        .mark_read_except(&unread_tabs, &unread_workspaces);
+    let changed = state.borrow_mut().notification_log.mark_read_except(
+        &open_tabs(&panes),
+        &unread_tabs,
+        &unread_workspaces,
+    );
     if changed {
         refresh(state);
     }
@@ -287,12 +301,19 @@ fn fill(state: &State, content: &PanelContent) {
         return;
     };
     let entries = state.borrow().notification_log.entries.clone();
-    let open_workspaces: HashSet<_> = state
-        .borrow()
-        .workspaces
-        .iter()
-        .map(|workspace| workspace.id.clone())
-        .collect();
+    let (open_workspaces, panes) = {
+        let app_state = state.borrow();
+        let workspaces = app_state.workspaces.iter();
+        let ids: HashSet<_> = workspaces
+            .clone()
+            .map(|workspace| workspace.id.clone())
+            .collect();
+        let panes: Vec<_> = workspaces
+            .flat_map(|workspace| workspace.split_container.panes())
+            .collect();
+        (ids, panes)
+    };
+    let open_tabs = open_tabs(&panes);
     actions.set_visible(!entries.is_empty());
     let focused_id = list.focus_child().map(|row| row.widget_name().to_string());
 
@@ -301,7 +322,13 @@ fn fill(state: &State, content: &PanelContent) {
         list.remove(&row);
     }
     for entry in &entries {
-        let row = build_row(entry, open_workspaces.contains(&entry.workspace_id), now);
+        // The tab can have moved out of a workspace that was closed since.
+        let reachable = open_workspaces.contains(&entry.workspace_id)
+            || entry
+                .tab_id
+                .as_ref()
+                .is_some_and(|tab_id| open_tabs.contains(tab_id));
+        let row = build_row(entry, reachable, now);
         list.append(&row);
         if focused_id.as_deref() == Some(row.widget_name().as_str()) {
             row.grab_focus();
@@ -314,7 +341,7 @@ fn fill(state: &State, content: &PanelContent) {
     }
 }
 
-fn build_row(entry: &Entry, workspace_is_open: bool, now: SystemTime) -> gtk::ListBoxRow {
+fn build_row(entry: &Entry, reachable: bool, now: SystemTime) -> gtk::ListBoxRow {
     let dot = gtk::Label::builder()
         .label("\u{25CF}")
         .valign(gtk::Align::Start)
@@ -350,9 +377,9 @@ fn build_row(entry: &Entry, workspace_is_open: bool, now: SystemTime) -> gtk::Li
     let row = gtk::ListBoxRow::builder()
         .child(&content)
         .name(entry.id.to_string())
-        .sensitive(workspace_is_open)
+        .sensitive(reachable)
         .build();
-    if !workspace_is_open {
+    if !reachable {
         row.set_tooltip_text(Some("This workspace was closed"));
     }
     row
@@ -505,14 +532,14 @@ mod tests {
         let now = SystemTime::now();
         log.record(&target("w1", Some("a")), "One", "first", now);
         log.record(&target("w2", None), "Two", "project", now);
-        assert!(!log.mark_read_except(&set(&["a"]), &set(&["w2"])));
+        assert!(!log.mark_read_except(&set(&["a"]), &set(&["a"]), &set(&["w2"])));
         assert_eq!(log.unread_count(), 2);
 
-        assert!(log.mark_read_except(&set(&[]), &set(&["w2"])));
+        assert!(log.mark_read_except(&set(&["a"]), &set(&[]), &set(&["w2"])));
         assert_eq!(log.unread_count(), 1);
 
         log.record(&target("w1", Some("a")), "One", "second", now);
-        log.mark_read_except(&set(&["a"]), &set(&[]));
+        log.mark_read_except(&set(&["a"]), &set(&["a"]), &set(&[]));
         let unread: Vec<_> = log
             .entries
             .iter()
@@ -520,6 +547,10 @@ mod tests {
             .map(|entry| entry.message.as_str())
             .collect();
         assert_eq!(unread, ["second"]);
+
+        // Another tab keeps the workspace unread, but this one was closed.
+        assert!(log.mark_read_except(&set(&["b"]), &set(&["b"]), &set(&["w1"])));
+        assert_eq!(log.unread_count(), 0);
     }
 
     #[test]

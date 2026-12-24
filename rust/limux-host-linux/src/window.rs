@@ -8718,6 +8718,7 @@ fn close_workspace_by_id_internal(
         split_container.retire_panes();
         crate::terminal::remove_from_stack_after_repaint(&ws.root);
         apply_top_bar_mode(state);
+        notification_panel::sync_closed_terminals(state);
         if persist {
             request_session_save(state);
         }
@@ -8765,6 +8766,7 @@ fn close_workspace_by_id_internal(
     // Refresh group counts, and show the new active row if it is collapsed.
     sidebar_groups::sync_sidebar(state);
     apply_top_bar_mode(state);
+    notification_panel::sync_closed_terminals(state);
     if persist {
         request_session_save(state);
     }

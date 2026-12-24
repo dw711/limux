@@ -6,8 +6,10 @@
 
 use super::*;
 
+const CARD_CSS_CLASS: &str = "limux-panel-card";
 const CARD_WIDTH: i32 = 560;
 const CARD_TOP_MARGIN: i32 = 64;
+const CARD_MARGIN: i32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PanelKind {
@@ -31,6 +33,13 @@ impl PanelHost {
     pub(super) fn new(contents: &impl IsA<gtk::Widget>) -> Rc<Self> {
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(contents));
+        // Alignment and a width request would cut the card off in a window
+        // narrower than the card.
+        overlay.connect_get_child_position(|overlay, child| {
+            child
+                .has_css_class(CARD_CSS_CLASS)
+                .then(|| card_position(overlay, child))
+        });
         Rc::new(Self {
             overlay,
             open: RefCell::new(None),
@@ -79,17 +88,10 @@ impl PanelHost {
 
         let card = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
-            .halign(gtk::Align::Center)
-            .valign(gtk::Align::Start)
-            .width_request(CARD_WIDTH)
-            .margin_top(CARD_TOP_MARGIN)
-            .margin_bottom(16)
-            .margin_start(16)
-            .margin_end(16)
             .overflow(gtk::Overflow::Hidden)
             .focusable(true)
             .build();
-        card.add_css_class("limux-panel-card");
+        card.add_css_class(CARD_CSS_CLASS);
         card.append(content);
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -143,6 +145,20 @@ impl PanelHost {
             contents.set_can_focus(focusable);
         }
     }
+}
+
+/// Centred near the top, as wide as the window allows up to `CARD_WIDTH`.
+fn card_position(overlay: &gtk::Overlay, card: &gtk::Widget) -> gtk::gdk::Rectangle {
+    let (min_width, _, _, _) = card.measure(gtk::Orientation::Horizontal, -1);
+    let width = CARD_WIDTH
+        .min(overlay.width() - 2 * CARD_MARGIN)
+        .max(min_width);
+    let (min_height, natural_height, _, _) = card.measure(gtk::Orientation::Vertical, width);
+    let height = natural_height
+        .min(overlay.height() - CARD_TOP_MARGIN - CARD_MARGIN)
+        .max(min_height);
+    let x = (overlay.width() - width) / 2;
+    gtk::gdk::Rectangle::new(x.max(0), CARD_TOP_MARGIN, width, height)
 }
 
 /// Close whichever panel is open before a command acts on the contents.

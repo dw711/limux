@@ -2098,3 +2098,89 @@ fn notification_panel_opens_the_terminal_behind_a_notification() {
     pump_until(wait, || !pane::workspace_has_unread_tabs(&first_id));
     assert!(!pane::workspace_has_unread_tabs(&first_id));
 }
+
+// A tab that moved to another workspace stays reachable after its old workspace
+// closes, and closing terminals takes their unread notifications off the count.
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn notifications_follow_moved_tabs_and_forget_closed_ones() {
+    let wait = std::time::Duration::from_secs(10);
+    let (state, _temp) = held_tab_test_window("dev.limux.NotificationCloseTest");
+    let window = state.borrow().window.clone();
+    pump_until(wait, || window.is_active());
+    let single_pane = || LayoutNodeState::Pane(PaneState::fallback(None));
+    let (moved_from, moved_root) = show_focused_workspace(&state, single_pane());
+    let (closed, closed_root) = show_focused_workspace(&state, single_pane());
+    let (moved_to, _) = show_focused_workspace(&state, single_pane());
+    show_focused_workspace(&state, single_pane());
+
+    let notify = |workspace_id: &str, root: &gtk::Widget| {
+        let pane_widget = first_leaf_pane(root);
+        let tab_id = pane::active_tab_in_pane(&pane_widget).unwrap();
+        let pane_id = pane::unread_tabs_in_pane(&pane_widget).unwrap().pane_id;
+        let target = DesktopNotificationTarget {
+            workspace_id: workspace_id.to_string(),
+            pane_id: Some(pane_id),
+            tab_id: Some(tab_id.clone()),
+        };
+        mark_workspace_unread_with_message(&state, workspace_id, "needs input", false, target);
+        (pane_id, tab_id)
+    };
+    let (pane_id, tab_id) = notify(&moved_from, &moved_root);
+    notify(&closed, &closed_root);
+    let unread = || state.borrow().notification_log.unread_count();
+    assert_eq!(unread(), 2);
+
+    assert!(handle_tab_drop_to_workspace(
+        &state,
+        &moved_to,
+        &format!("{pane_id}:{tab_id}")
+    ));
+    close_workspace_by_id(&state, &moved_from);
+    assert_eq!(unread(), 2, "the moved terminal still waits");
+    close_workspace_by_id(&state, &closed);
+    assert_eq!(unread(), 1, "a closed terminal no longer counts");
+
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    let list = state
+        .borrow()
+        .notification_content
+        .as_ref()
+        .and_then(|content| content.list.upgrade())
+        .unwrap();
+    // Newest first: the closed terminal, then the moved one.
+    assert!(!list.row_at_index(0).unwrap().is_sensitive());
+    let moved_row = list.row_at_index(1).unwrap();
+    assert!(moved_row.is_sensitive());
+    moved_row.emit_activate();
+    let active_id = || state.borrow().active_workspace().unwrap().id.clone();
+    pump_until(wait, || active_id() == moved_to);
+    assert_eq!(active_id(), moved_to);
+}
+
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn a_panel_fits_in_a_window_narrower_than_the_panel() {
+    gtk::init().expect("initialize GTK");
+    let host = overlay_panel::PanelHost::new(&gtk::Label::new(None));
+    let window = gtk::Window::builder()
+        .child(host.widget())
+        .default_width(400)
+        .default_height(300)
+        .build();
+    window.present();
+    let content = gtk::Label::builder()
+        .label("a notification that is much longer than the window is wide ".repeat(4))
+        .wrap(true)
+        .build();
+    host.open(overlay_panel::PanelKind::Notifications, &content, None);
+    let wait = std::time::Duration::from_secs(5);
+    pump_until(wait, || content.width() > 1 && host.widget().width() > 1);
+    let bounds = content.compute_bounds(host.widget()).unwrap();
+    assert!(bounds.x() >= 0.0, "{bounds:?}");
+    assert!(
+        bounds.x() + bounds.width() <= host.widget().width() as f32,
+        "{bounds:?}"
+    );
+    window.close();
+}
