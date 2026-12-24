@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 const CLAUDE: &str = r##"#!/bin/sh
 set -e
+[ -z "$NESTED" ] || exec tmux -L nested new-session -d
 printf '%s\n' "$@" > "$HOME/arguments"
 [ "$CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS" = 1 ]
 t="tmux -S ${TMUX%%,*}"
@@ -28,6 +29,8 @@ $t respawn-pane -k -t "$two" -- "echo second"
 $t kill-pane -t "$two"
 ! $t kill-pane -t %0
 tmux -L mine new-session -d
+tmux send-keys -t dev:0 'npm start' Enter
+NESTED=1 timeout 10 "$CLI" claude-teams
 "##;
 
 const REAL_TMUX: &str = "#!/bin/sh\n[ -z \"$TMUX\" ] && echo \"$@\" >> \"$HOME/real-tmux\"\n";
@@ -37,6 +40,7 @@ fn run(home: &std::path::Path, surface: Option<&str>, args: &[&str]) -> Output {
     command
         .env_clear()
         .env("HOME", home)
+        .env("CLI", env!("CARGO_BIN_EXE_limux-cli"))
         .env("XDG_RUNTIME_DIR", home)
         .env("LIMUX_SOCKET", home.join("cli.sock"))
         .env(
@@ -83,6 +87,10 @@ fn a_team_opens_in_panes_beside_its_lead() {
                     "surface.create" => {
                         json!({"id": id, "ok": true, "result": {"surface_ref": "surface:2:two"}})
                     }
+                    // Where the tab is now, not where it opened.
+                    "surface.health" => {
+                        json!({"id": id, "ok": true, "result": {"surfaces": [{"pane_id": "9"}]}})
+                    }
                     _ => json!({"id": id, "ok": true, "result": {}}),
                 };
                 log.lock().unwrap().push(request);
@@ -108,7 +116,7 @@ fn a_team_opens_in_panes_beside_its_lead() {
     );
     assert_eq!(
         std::fs::read_to_string(home.join("real-tmux")).unwrap(),
-        "-L mine new-session -d\n"
+        "-L mine new-session -d\nsend-keys -t dev:0 npm start Enter\n-L nested new-session -d\n"
     );
 
     let requests = requests.lock().unwrap();
@@ -136,7 +144,7 @@ fn a_team_opens_in_panes_beside_its_lead() {
     let tab = sent("surface.create")[0];
     assert_eq!(
         (&tab["pane_id"], &tab["focus"]),
-        (&json!("2"), &json!(false))
+        (&json!("9"), &json!(false))
     );
     assert_eq!(sent("surface.send_text")[0]["text"], panes[1]["command"]);
     assert_eq!(

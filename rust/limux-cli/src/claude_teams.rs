@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -29,6 +29,7 @@ pub const TMUX_COMMAND: &str = "claude-teams-tmux";
 const TEAM_ENV: &str = "LIMUX_CLAUDE_TEAM";
 const TEAMS_DIR: &str = "claude-teams";
 const STATE_FILE: &str = "panes.json";
+const SESSION: &str = "limux";
 const WINDOW: &str = "@0";
 const LEAD: u32 = 0;
 /// How long a teammate may take to end before its pane is closed anyway.
@@ -60,7 +61,9 @@ pub fn start(args: &[String]) -> Result<()> {
     Team::new(lead).save(&team)?;
 
     let mut paths = vec![bin];
-    paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
+    paths.extend(paths_without_teams(
+        &env::var_os("PATH").unwrap_or_default(),
+    ));
     let error = Command::new("claude")
         .args(claude_arguments(args))
         .env("PATH", env::join_paths(paths)?)
@@ -74,6 +77,21 @@ pub fn start(args: &[String]) -> Result<()> {
         .exec();
     let _ = fs::remove_dir_all(&team);
     Err(anyhow::Error::new(error).context("failed to start claude"))
+}
+
+/// The folders of `PATH` without the `tmux` of any team. A lead can start
+/// another lead.
+fn paths_without_teams(path: &OsStr) -> Vec<PathBuf> {
+    let is_ours = |folder: &Path| {
+        folder.ends_with("bin")
+            && folder
+                .ancestors()
+                .nth(2)
+                .is_some_and(|teams| teams.ends_with(TEAMS_DIR))
+    };
+    env::split_paths(path)
+        .filter(|folder| !is_ours(folder))
+        .collect()
 }
 
 fn claude_arguments(args: &[String]) -> Vec<String> {
@@ -115,23 +133,27 @@ struct Pane {
     /// `None` until Claude Code says what to run in it.
     surface: Option<String>,
     title: Option<String>,
+    /// Names the files of the command that runs in it.
+    start: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Team {
     panes: BTreeMap<u32, Pane>,
     next: u32,
+    starts: u32,
 }
 
 impl Team {
     fn new(lead: String) -> Self {
         let lead = Pane {
             surface: Some(lead),
-            title: None,
+            ..Pane::default()
         };
         Self {
             panes: BTreeMap::from([(LEAD, lead)]),
             next: LEAD + 1,
+            starts: 0,
         }
     }
 
@@ -155,12 +177,15 @@ impl Team {
 
     /// The pane to split for the next teammate, and to which side: they share a
     /// column on the right of the lead. Claude Code splits any pane it likes and
-    /// asks tmux to arrange them like that afterwards.
-    fn neighbour(&self) -> Option<(&str, &'static str)> {
-        self.panes.iter().rev().find_map(|(id, pane)| {
-            let side = if *id == LEAD { "right" } else { "down" };
-            Some((pane.surface.as_deref()?, side))
-        })
+    /// asks tmux to arrange them like that afterwards. Starts with the best choice.
+    fn neighbours(&self) -> Vec<(String, &'static str)> {
+        let panes = self.panes.iter().rev();
+        panes
+            .filter_map(|(id, pane)| {
+                let side = if *id == LEAD { "right" } else { "down" };
+                Some((pane.surface.clone()?, side))
+            })
+            .collect()
     }
 }
 
@@ -177,6 +202,8 @@ fn pane_id(name: &str) -> Option<u32> {
 /// A tmux command line: `tmux [-S server] command [options] [words]`.
 #[derive(Debug, PartialEq, Eq)]
 struct Request<'a> {
+    /// Whether `-S` names the server that `TMUX` stands for.
+    has_server: bool,
     command: &'a str,
     options: Vec<(char, &'a str)>,
     words: Vec<&'a str>,
@@ -207,7 +234,8 @@ impl<'a> Request<'a> {
     fn parse(args: &'a [String], server: &str) -> Option<Self> {
         let mut args = args.iter().map(String::as_str);
         let mut command = args.next()?;
-        if command == "-S" {
+        let has_server = command == "-S";
+        if has_server {
             if args.next()? != server {
                 return None;
             }
@@ -215,6 +243,7 @@ impl<'a> Request<'a> {
         }
         let with_value = COMMANDS.iter().find(|(name, _)| *name == command)?.1;
         let mut request = Self {
+            has_server,
             command,
             options: Vec::new(),
             words: Vec::new(),
@@ -251,13 +280,36 @@ impl<'a> Request<'a> {
         found.map(|(_, value)| *value)
     }
 
+    /// Whether this is about a pane of the team. Without `-S`, the name of a
+    /// pane can also be from a real tmux that an agent uses for itself, and the
+    /// lead's pane is never typed in or closed for the team.
+    fn is_for_team(&self, team: &Team) -> bool {
+        let Some(name) = self.option('t') else {
+            return !self.changes_pane() || self.has_server;
+        };
+        if self.has_server {
+            return true;
+        }
+        match pane_id(name) {
+            Some(LEAD) => !self.changes_pane(),
+            Some(id) => team.panes.contains_key(&id),
+            None => name == WINDOW || name == SESSION || name.starts_with("limux:"),
+        }
+    }
+
+    fn changes_pane(&self) -> bool {
+        matches!(self.command, "send-keys" | "respawn-pane" | "kill-pane")
+    }
+
     /// The pane named by `-t`, or the one that the command was typed in.
     fn target(&self) -> Result<u32> {
         match self.option('t') {
             None => Ok(env_opt("TMUX_PANE")
                 .and_then(|name| pane_id(&name))
                 .unwrap_or(LEAD)),
-            Some(name) if name.starts_with('@') || name.contains(':') => Ok(LEAD),
+            Some(name) if name == WINDOW || name == SESSION || name.starts_with("limux:") => {
+                Ok(LEAD)
+            }
             Some(name) => pane_id(name).ok_or_else(|| anyhow!("can't find pane: {name}")),
         }
     }
@@ -266,18 +318,22 @@ impl<'a> Request<'a> {
 /// Act as `tmux` for the team that `args` come from.
 pub async fn tmux(client: &mut Client, args: &[String]) -> Result<()> {
     let Some(team) = env::var_os(TEAM_ENV).map(PathBuf::from) else {
-        return run_real_tmux(args, None);
+        return run_real_tmux(args);
     };
     if matches!(args, [only] if only == "-V") {
         return super::print_output(REPORTED_VERSION);
     }
     let Some(request) = Request::parse(args, &server(&team)) else {
-        return run_real_tmux(args, Some(&team));
+        return run_real_tmux(args);
     };
     // Claude Code starts several teammates at the same time.
     let lock = fs::File::create(team.join("lock")).context("this team has ended")?;
     lock.lock().context("failed to lock the team")?;
     let mut state = Team::load(&team)?;
+    if !request.is_for_team(&state) {
+        drop(lock);
+        return run_real_tmux(args);
+    }
     let before = state.clone();
     let mut closing = Vec::new();
     let output = handle(client, &team, &mut state, &request, &mut closing).await;
@@ -287,9 +343,13 @@ pub async fn tmux(client: &mut Client, args: &[String]) -> Result<()> {
     // Claude Code takes a second or two to end. At its own exit the lead closes
     // every teammate at the same time and waits only a moment.
     drop(lock);
-    for (id, surface) in closing {
-        end_command(&team, id).await;
-        close(client, &surface).await?;
+    for pane in closing {
+        if let Some(start) = pane.start {
+            end_command(&process_file(&team, start)).await;
+        }
+        if let Some(surface) = pane.surface {
+            close(client, &surface).await?;
+        }
     }
     match output? {
         Some(text) => super::print_output(&text),
@@ -299,12 +359,9 @@ pub async fn tmux(client: &mut Client, args: &[String]) -> Result<()> {
 
 /// Replace this process with the next `tmux` on `PATH`, without the variables
 /// that make it look like it is inside one.
-fn run_real_tmux(args: &[String], team: Option<&Path>) -> Result<()> {
-    let ours = team.map(|team| team.join("bin"));
-    let paths: Vec<PathBuf> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .filter(|path| Some(path) != ours.as_ref())
-        .collect();
-    let paths: OsString = env::join_paths(paths)?;
+fn run_real_tmux(args: &[String]) -> Result<()> {
+    let paths = paths_without_teams(&env::var_os("PATH").unwrap_or_default());
+    let paths = env::join_paths(paths)?;
     let error = Command::new("tmux")
         .args(args)
         .env("PATH", paths)
@@ -323,7 +380,7 @@ async fn handle(
     team: &Path,
     state: &mut Team,
     request: &Request<'_>,
-    closing: &mut Vec<(u32, String)>,
+    closing: &mut Vec<Pane>,
 ) -> Result<Option<String>> {
     match request.command {
         "show" | "show-options" => {
@@ -348,7 +405,7 @@ async fn handle(
             return Ok(printed.then(|| expand(format, id, &title)));
         }
         "list-panes" => {
-            forget_closed(client, state).await?;
+            forget_closed(client, team, state).await?;
             let format = request.option('F').unwrap_or("#{pane_id}");
             let lines: Vec<String> = state
                 .panes
@@ -375,13 +432,12 @@ async fn handle(
         }
         "respawn-pane" => {
             let id = request.target()?;
-            if let Some(surface) = state.pane(id)?.surface.take() {
-                if id == LEAD {
-                    state.pane(id)?.surface = Some(surface);
-                    bail!("the lead's pane cannot be restarted");
-                }
-                closing.push((id, surface));
+            if id == LEAD {
+                bail!("the lead's pane cannot be restarted");
             }
+            let pane = state.pane(id)?;
+            closing.push(pane.clone());
+            pane.surface = None;
             open(client, team, state, id, &request.words.join(" ")).await?;
         }
         "send-keys" => send_keys(client, team, state, request).await?,
@@ -416,8 +472,7 @@ async fn handle(
             if id == LEAD {
                 bail!("the lead's pane stays open");
             }
-            let pane = state.panes.remove(&id);
-            closing.extend(pane.and_then(|pane| Some((id, pane.surface?))));
+            closing.extend(state.panes.remove(&id));
         }
         // Colours, borders and sizes, which Limux has its own of.
         _ => {}
@@ -440,7 +495,7 @@ fn expand(format: &str, id: u32, title: &str) -> String {
             "pane_id" => text.push_str(&pane_name(id)),
             "window_id" => text.push_str(WINDOW),
             "pane_title" => text.push_str(title),
-            "session_name" => text.push_str("limux"),
+            "session_name" => text.push_str(SESSION),
             "window_name" => text.push_str("team"),
             "pane_index" => text.push_str(&id.to_string()),
             "window_index" | "pane_dead" | "pane_top" | "pane_left" | "window_bigger" => {
@@ -517,42 +572,31 @@ async fn open(
     command: &str,
 ) -> Result<()> {
     state.pane(id)?;
-    forget_closed(client, state).await?;
-    let (beside, side) = state
-        .neighbour()
-        .map(|(beside, side)| (beside.to_string(), side))
-        .ok_or_else(|| anyhow!("the lead's pane is gone"))?;
-
+    forget_closed(client, team, state).await?;
     // The command holds a key of the team, so keep it out of the shell's
     // history and off the screen.
-    let script = team.join(format!("start-{id}.sh"));
-    let _ = fs::remove_file(&script);
+    let number = state.starts;
+    state.starts += 1;
+    let script = team.join(format!("start-{number}.sh"));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&script)
         .context("failed to write the teammate's command")?;
-    let environment = lead_environment(env::vars_os(), &team.join("bin"));
-    file.write_all(start_script(team, id, &environment, command).as_bytes())?;
+    let environment = lead_environment(env::vars_os());
+    file.write_all(start_script(&process_file(team, number), &environment, command).as_bytes())?;
     drop(file);
     let start = format!("exec sh {}", shell_single_quote(&script.to_string_lossy()));
 
-    let params = json!({
-        "surface_id": beside,
-        "direction": side,
-        "command": start,
-        // The user goes on typing to the lead.
-        "focus": false,
-        "share_evenly": true,
-    });
-    let surface = match client.call("pane.create", params).await {
-        Ok(created) => opened_surface(&created),
-        Err(error) if error.to_string().contains("not enough room") => {
-            open_behind(client, &beside, &start).await
+    let mut surface = Err(anyhow!("the lead's pane is gone"));
+    for (beside, side) in state.neighbours() {
+        surface = open_beside(client, &beside, side, &start).await;
+        // Limux does not find a pane while another one is zoomed.
+        if !is_gone(&surface) {
+            break;
         }
-        Err(error) => Err(error),
-    };
+    }
     let surface = match surface {
         Ok(surface) => surface,
         Err(error) => {
@@ -562,55 +606,68 @@ async fn open(
     };
     let pane = state.pane(id)?;
     pane.surface = Some(surface.clone());
+    pane.start = Some(number);
     if let Some(title) = pane.title.clone() {
         rename(client, &surface, &title).await?;
     }
     Ok(())
 }
 
-fn process_file(team: &Path, id: u32) -> PathBuf {
-    team.join(format!("process-{id}"))
+/// Where a command's shell keeps its line of `/proc/<process>/stat`.
+fn process_file(team: &Path, start: u32) -> PathBuf {
+    team.join(format!("process-{start}"))
 }
 
 /// The shell script that a teammate's pane runs. It ends as the teammate did,
-/// or well after `end_command`, because Limux keeps a pane open to show what
-/// went wrong in it.
-fn start_script(team: &Path, id: u32, environment: &str, command: &str) -> String {
-    let process = shell_single_quote(&process_file(team, id).to_string_lossy());
+/// because Limux keeps a pane open to show what went wrong in it. After
+/// `end_command` it leaves a moment to close the pane, because Limux marks the
+/// workspace when a process ends in a tab that is not on show.
+fn start_script(process: &Path, environment: &str, command: &str) -> String {
+    let process = shell_single_quote(&process.to_string_lossy());
     format!(
         "rm -f -- \"$0\"\n\
-         echo $$ > {process}\n\
+         cat /proc/$$/stat > {process}\n\
          {environment}{command}\n\
          status=$?\n\
          rm -f -- {process}\n\
-         [ \"$status\" = 129 ] || exit \"$status\"\n"
+         [ \"$status\" = 129 ] && exec sleep 3\n\
+         exit \"$status\"\n"
     )
+}
+
+/// The process and its start time from a line of `/proc/<process>/stat`. A
+/// process that ended can leave its number to another.
+fn identity(stat: &str) -> Option<(u32, &str)> {
+    let process = stat.split_whitespace().next()?.parse().ok()?;
+    let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
+    Some((process, started))
+}
+
+/// The shell of a command that is still running.
+fn running_shell(process_file: &Path) -> Option<u32> {
+    let saved = fs::read_to_string(process_file).ok()?;
+    let (shell, started) = identity(&saved)?;
+    let now = fs::read_to_string(format!("/proc/{shell}/stat")).ok()?;
+    (identity(&now)? == (shell, started)).then_some(shell)
 }
 
 /// Hang up on the command of a pane, as tmux does, and wait for its end. Limux
 /// would wait for it too, but with its window frozen.
-async fn end_command(team: &Path, id: u32) {
-    let file = process_file(team, id);
-    let mut hung_up = false;
-    let commands = fs::read_to_string(&file)
-        .and_then(|shell| {
-            let shell = shell.trim();
-            fs::read_to_string(format!("/proc/{shell}/task/{shell}/children"))
-        })
-        .unwrap_or_default();
-    let commands = commands.split_whitespace().filter_map(|id| id.parse().ok());
-    for command in commands.filter(|command| *command > 1) {
-        // SAFETY: `kill` takes no pointers.
-        unsafe { libc::kill(command, libc::SIGHUP) };
-        hung_up = true;
+async fn end_command(process_file: &Path) {
+    if let Some(shell) = running_shell(process_file) {
+        let commands = fs::read_to_string(format!("/proc/{shell}/task/{shell}/children"));
+        let commands = commands.unwrap_or_default();
+        let mut hung_up = false;
+        for command in commands.split_whitespace().filter_map(|id| id.parse().ok()) {
+            // SAFETY: `kill` takes no pointers.
+            hung_up |= unsafe { libc::kill(command, libc::SIGHUP) } == 0;
+        }
+        let deadline = Instant::now() + END_TIMEOUT;
+        while hung_up && running_shell(process_file).is_some() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
-    if !hung_up {
-        return;
-    }
-    let deadline = Instant::now() + END_TIMEOUT;
-    while file.exists() && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let _ = fs::remove_file(process_file);
 }
 
 fn opened_surface(created: &Value) -> Result<String> {
@@ -618,10 +675,33 @@ fn opened_surface(created: &Value) -> Result<String> {
         .ok_or_else(|| anyhow!("Limux did not say which pane it opened"))
 }
 
+/// Run `start` in a new pane on that side of `beside`, or in a tab of it if
+/// there is no room.
+async fn open_beside(client: &mut Client, beside: &str, side: &str, start: &str) -> Result<String> {
+    let params = json!({
+        "surface_id": beside,
+        "direction": side,
+        "command": start,
+        // The user goes on typing to the lead.
+        "focus": false,
+        "share_evenly": true,
+    });
+    match client.call("pane.create", params).await {
+        Ok(created) => opened_surface(&created),
+        Err(error) if error.to_string().contains("not enough room") => {
+            open_behind(client, beside, start).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Run `start` in a new tab of the pane that shows `beside`, behind its tab.
 async fn open_behind(client: &mut Client, beside: &str, start: &str) -> Result<String> {
-    let pane = beside.strip_prefix("surface:").unwrap_or(beside);
-    let pane = pane.split(':').next().unwrap_or_default();
+    // The user may have moved the tab, so ask where it is now.
+    let health = client
+        .call("surface.health", json!({ "surface_id": beside }))
+        .await?;
+    let pane = &health["surfaces"][0]["pane_id"];
     let params = json!({ "pane_id": pane, "focus": false });
     let surface = opened_surface(&client.call("surface.create", params).await?)?;
     for (method, name, value) in [
@@ -636,10 +716,7 @@ async fn open_behind(client: &mut Client, beside: &str, start: &str) -> Result<S
 
 /// Shell lines that give a teammate the environment of its lead, as tmux would.
 /// Limux terminals otherwise start with the environment of the app.
-fn lead_environment(
-    variables: impl Iterator<Item = (OsString, OsString)>,
-    our_bin: &Path,
-) -> String {
+fn lead_environment(variables: impl Iterator<Item = (OsString, OsString)>) -> String {
     let mut lines = String::new();
     for (name, value) in variables {
         let (Some(name), Some(mut value)) = (name.to_str(), value.to_str().map(str::to_string))
@@ -654,12 +731,17 @@ fn lead_environment(
         let own = name.starts_with("LIMUX_")
             || name.starts_with("TMUX")
             || matches!(name, "TERM" | "PWD" | "OLDPWD" | "SHLVL" | "_");
-        if !is_name || own {
+        // Setting one of these ends a script of bash.
+        let read_only = matches!(
+            name,
+            "BASHOPTS" | "BASH_VERSINFO" | "EUID" | "PPID" | "SHELLOPTS" | "UID"
+        );
+        if !is_name || own || read_only {
             continue;
         }
         if name == "PATH" {
-            let paths = env::split_paths(&value).filter(|path| path != our_bin);
-            let Ok(Ok(paths)) = env::join_paths(paths).map(OsString::into_string) else {
+            let paths = env::join_paths(paths_without_teams(OsStr::new(&value)));
+            let Ok(Ok(paths)) = paths.map(OsString::into_string) else {
                 continue;
             };
             value = paths;
@@ -674,7 +756,7 @@ async fn rename(client: &mut Client, surface: &str, title: &str) -> Result<()> {
     client.call("tab.action", params).await.map(|_| ())
 }
 
-fn is_gone(result: &Result<Value>) -> bool {
+fn is_gone<T>(result: &Result<T>) -> bool {
     matches!(result, Err(error) if error.to_string().starts_with("not_found"))
 }
 
@@ -688,11 +770,16 @@ async fn close(client: &mut Client, surface: &str) -> Result<()> {
 }
 
 /// Drop teammates whose pane the user closed or whose command ended.
-async fn forget_closed(client: &mut Client, state: &mut Team) -> Result<()> {
+async fn forget_closed(client: &mut Client, team: &Path, state: &mut Team) -> Result<()> {
+    // Limux does not find a pane either while another one is zoomed.
     let open: Vec<(u32, String)> = state
         .panes
         .iter()
         .filter(|(id, _)| **id != LEAD)
+        .filter(|(_, pane)| {
+            let shell = |start| running_shell(&process_file(team, start));
+            pane.start.and_then(shell).is_none()
+        })
         .filter_map(|(id, pane)| Some((*id, pane.surface.clone()?)))
         .collect();
     for (id, surface) in open {
@@ -753,18 +840,18 @@ mod tests {
     fn teammates_share_a_column_beside_the_lead() {
         let mut team = Team::new("lead".to_string());
         team.panes.insert(1, Pane::default());
-        assert_eq!(team.neighbour(), Some(("lead", "right")));
+        assert_eq!(team.neighbours()[0], ("lead".to_string(), "right"));
         for (id, surface) in [(1, "one"), (2, "two")] {
             let pane = Pane {
                 surface: Some(surface.to_string()),
-                title: None,
+                ..Pane::default()
             };
             team.panes.insert(id, pane);
         }
         team.panes.insert(3, Pane::default());
-        assert_eq!(team.neighbour(), Some(("two", "down")));
+        assert_eq!(team.neighbours()[0], ("two".to_string(), "down"));
         team.panes.remove(&2);
-        assert_eq!(team.neighbour(), Some(("one", "down")));
+        assert_eq!(team.neighbours()[0], ("one".to_string(), "down"));
     }
 
     #[test]
@@ -780,7 +867,12 @@ mod tests {
     #[test]
     fn a_teammate_gets_the_environment_of_the_lead() {
         let variables = [
-            ("PATH", "/team/bin:/usr/bin:/bin"),
+            (
+                "PATH",
+                "/run/limux/claude-teams/7/bin:/usr/bin:/run/limux/claude-teams/8/bin:/bin",
+            ),
+            ("UID", "1000"),
+            ("SHELLOPTS", "braceexpand"),
             ("NOTE", "it's\n$(false)"),
             ("LIMUX_SURFACE_ID", "1:a"),
             ("TMUX", "/team/tmux,1,0"),
@@ -788,50 +880,91 @@ mod tests {
             ("BASH_FUNC_x%%", "() { :; }"),
         ]
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));
-        let lines = lead_environment(variables.into_iter(), Path::new("/team/bin"));
+        let lines = lead_environment(variables.into_iter());
         let script = format!("{lines}printf '%s|' \"$PATH\" \"$NOTE\" \"$LIMUX_SURFACE_ID$TMUX\"");
-        let output = Command::new("/bin/sh")
-            .env_clear()
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "/usr/bin:/bin|it's\n$(false)||"
-        );
-        assert!(output.stderr.is_empty(), "{output:?}");
+        // Some systems have bash as their sh.
+        for shell in [&["sh"][..], &["bash", "--posix"]] {
+            let output = Command::new(shell[0])
+                .args(&shell[1..])
+                .args(["-c", &script])
+                .env_remove("LIMUX_SURFACE_ID")
+                .env_remove("TMUX")
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                "/usr/bin:/bin|it's\n$(false)||"
+            );
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
     }
 
     #[test]
     fn a_teammate_that_is_hung_up_on_ends_well() {
-        use std::os::unix::process::CommandExt as _;
         let team = tempfile::tempdir().unwrap();
+        let process = process_file(team.path(), 1);
         let run = |name: &str, command: &str| {
             let script = team.path().join(name);
-            fs::write(&script, start_script(team.path(), 1, "", command)).unwrap();
-            let shell = Command::new("/bin/sh")
-                .arg(&script)
-                .process_group(0)
-                .spawn();
+            fs::write(&script, start_script(&process, "", command)).unwrap();
+            let shell = Command::new("/bin/sh").arg(&script).spawn();
             (script, shell.unwrap())
         };
-        let (script, mut failed) = run("fails", "exit_status() { return 3; }; exit_status");
+        let end = || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(end_command(&process));
+        };
+        let (script, mut failed) = run("fails", "( exit 3 )");
         assert_eq!(failed.wait().unwrap().code(), Some(3));
         assert!(!script.exists());
 
         let (_, mut shell) = run("sleeps", "sleep 60");
         let started = Instant::now();
-        while !process_file(team.path(), 1).exists() {
+        while running_shell(&process) != Some(shell.id()) {
             assert!(started.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(5));
         }
-        tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap()
-            .block_on(end_command(team.path(), 1));
-        assert_eq!(shell.wait().unwrap().code(), Some(0));
+
+        // A process that only has the same number is left alone.
+        let saved = fs::read_to_string(&process).unwrap();
+        let (_, start_time) = identity(&saved).unwrap();
+        fs::write(&process, saved.replace(start_time, "1")).unwrap();
+        end();
+        assert!(!process.exists());
+        assert!(shell.try_wait().unwrap().is_none());
+
+        fs::write(&process, &saved).unwrap();
+        // The shell itself stays a zombie until it is waited for.
+        let ended = std::thread::spawn(move || shell.wait().unwrap());
+        end();
+        assert_eq!(ended.join().unwrap().code(), Some(0));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_real_tmux_keeps_its_own_panes() {
+        let mut team = Team::new("lead".to_string());
+        team.panes.insert(1, Pane::default());
+        for (line, ours) in [
+            ("send-keys -t %1 ls Enter", true),
+            ("send-keys -t dev:0 ls Enter", false),
+            ("send-keys -t %0 ls Enter", false),
+            ("send-keys -t %7 ls Enter", false),
+            ("send-keys ls Enter", false),
+            ("kill-pane -t dev", false),
+            ("capture-pane -t dev:0 -p", false),
+            ("list-panes -t @0", true),
+            ("list-panes -t limux:0", true),
+            ("display-message -t %0 -p x", true),
+            ("display-message -p x", true),
+            ("-S /team kill-pane -t %7", true),
+        ] {
+            let args = words(line);
+            let request = Request::parse(&args, "/team").unwrap();
+            assert_eq!(request.is_for_team(&team), ours, "{line}");
+        }
     }
 
     #[test]
