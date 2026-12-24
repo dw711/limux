@@ -92,6 +92,9 @@ limux new-pane --direction right --command claude
 # Start one pane per agent and write an AGENTS.md that explains how they talk
 limux agent-team --agents codex,claude --cwd "$PWD"
 
+# Start an agent that sends others off into different folders and follows them
+limux coordinator start "Fix the login bug in ~/src/api and update the docs in ~/src/web"
+
 # Ask the human
 limux notify --subtitle "needs review" --body "blocked on auth choice" "Input needed"
 
@@ -139,7 +142,7 @@ Limux has no telemetry and no account. Its control API is a Unix socket on your 
 |---|---|
 | [Install](docs/install.md) | Packages, dependencies, browser sandbox, uninstall |
 | [Using Limux](docs/usage.md) | Workspaces, autostart, notifications, exited terminals, image paste, window activation |
-| [Coding agents](docs/agents.md) | Hooks, notifications, agent teams, scripting panes |
+| [Coding agents](docs/agents.md) | Hooks, notifications, agent teams, the coordinator, scripting panes |
 | [Keyboard shortcuts](docs/keyboard-shortcuts.md) | Every default binding |
 | [SSH workspaces](docs/ssh.md) | Persistent sessions, reconnect, remote notifications |
 | [Flatpak](flatpak/README.md) | Local Flatpak build |

@@ -48,6 +48,13 @@ fn is_output_switch(arg: &str) -> bool {
 /// Whether `--help` or `-h` is an option here, and not a value, text to send or
 /// part of a hook command.
 pub(crate) fn asks_for_help(command: &str, args: &[String]) -> bool {
+    if command == "coordinator" {
+        // After its subcommand and target come tasks and messages.
+        return args
+            .iter()
+            .take(2)
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h"));
+    }
     let takes_text = matches!(
         command,
         "send"

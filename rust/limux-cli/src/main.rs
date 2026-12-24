@@ -18,6 +18,7 @@ use tokio::net::UnixStream;
 mod agent_hooks;
 mod agent_team_file;
 mod command_args;
+mod coordinator;
 mod session_snapshot;
 mod terminal_notifications;
 
@@ -357,7 +358,29 @@ Agent integrations:
       each CLI in its pane, and writes AGENTS.md describing the <agent-msg>
       XML protocol so peers can talk via
       `limux send --surface <peer-surface-id> <envelope>`, then
-      `limux send-key --surface <peer-surface-id> Enter`."#;
+      `limux send-key --surface <peer-surface-id> Enter`.
+  coordinator <subcommand> ...
+      Sends agents off into different folders, each in a workspace of its own.
+      start [--agent <name>] [--agent-arg <arg>]... [--cwd <path>] [--task-file <path|->] [--dry-run] [<task>]
+          Opens an agent that already knows how to coordinate.
+      guide
+          Prints those instructions, for an agent that is already running.
+      dispatch <folder> [--agent claude|codex|opencode|gemini|agy] [--name <name>] [--worktree <branch>]
+          [--shared] [--agent-arg <arg>]... [--task-file <path|->] [--dry-run] [<task>]
+          Starts a worker in <folder>, or in a new git worktree of it. --shared
+          allows a folder where another worker is active.
+      list
+          Every worker, its state and its last report.
+      wait [--timeout <seconds>] [<worker>]...
+          Returns when a worker finishes or needs something, or after 100 seconds.
+      read <worker> [--lines <n>]
+      message <worker> [--force] <text>
+      focus <worker>
+      close <worker> [--force] [--remove-worktree]
+          Closes the workspace. Files, worktree and branch stay, except that
+          --remove-worktree removes a worktree without unsaved changes.
+      report [--status done|blocked] [--worker <name>] <summary>
+          What a worker runs when it stops."#;
 
 /// The usage of one command, as `HELP` lists it.
 fn command_help(command: &str) -> Option<String> {
@@ -1242,6 +1265,12 @@ fn agent_hook_notification(
                 ))
             }
         }
+        "StopFailure" | "stop-failure" => Some((
+            format!("{agent_label} stopped with an error"),
+            hook_str(payload, &["last_assistant_message", "error"])
+                .unwrap_or("the turn failed")
+                .to_owned(),
+        )),
         "SessionStart" | "session-start" | "SessionEnd" | "session-end" | "UserPromptSubmit"
         | "prompt-submit" | "PreInvocation" | "pre-invocation" | "PostInvocation"
         | "post-invocation" | "PreToolUse" | "PostToolUse" | "SubagentStop" | "subagent-stop"
@@ -1291,7 +1320,9 @@ async fn run_agent_hook(
 
     // Build a human-friendly title + body depending on event + agent.
     persist_agent_hook_session(agent, args, &payload, &event)?;
-    let notification_title_body = agent_hook_notification(agent, &event, &payload);
+    let reported = coordinator::note_hook(client, agent, &event, &payload).await;
+    let notification_title_body =
+        agent_hook_notification(agent, &event, &payload).filter(|_| !reported);
 
     if let Some((title, body)) = notification_title_body {
         let subtitle = hook_str(
@@ -2178,6 +2209,7 @@ fn install_hook_target(agent: agent_hooks::AgentKind, osc: bool) -> Result<()> {
                 ("SessionStart", "session-start"),
                 ("UserPromptSubmit", "prompt-submit"),
                 ("Stop", "stop"),
+                ("StopFailure", "stop-failure"),
                 ("Notification", "notification"),
                 ("SessionEnd", "session-end"),
             ],
@@ -5114,6 +5146,7 @@ async fn execute_command(client: &mut Client, opts: &GlobalOptions) -> Result<Co
                 CommandOutput::Text("OK".to_string())
             }
         }
+        "coordinator" => coordinator::run(client, args, opts.json_output).await?,
         "agent-team" => {
             let payload = run_agent_team(client, args).await?;
             if opts.json_output {

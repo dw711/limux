@@ -123,6 +123,9 @@ The CLI surface lives in `rust/limux-cli/src/main.rs`:
 - `agent_launch_command` maps supported agents to launch commands.
 - `run_agent_team` splits the current workspace and launches peers.
 - `build_agents_md` writes the generated runtime protocol file.
+- `coordinator/` sends agents to separate folders and follows them through agent
+  hooks, `coordinator report` and `/proc`. `Worker::apply_hook` and
+  `Worker::refresh` in `store.rs` hold every state change.
 
 Keep `limux agent-team --dry-run` working without a host. For live behavior,
 the headless Weston smoke script exercises terminal surface health, input and

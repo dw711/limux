@@ -394,38 +394,7 @@ impl AgentHookSessionStore {
     }
 
     fn lock(&self) -> Result<File> {
-        if let Some(parent) = self.path.parent() {
-            ensure_private_dir(parent)?;
-        }
-        // Keep a stable sibling inode: the JSON is replaced by rename, and
-        // unlinking the lock file would let another writer lock a different inode.
-        let lock_path = self.path.with_extension("lock");
-        let mut opts = File::options();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let lock = opts
-            .open(&lock_path)
-            .with_context(|| format!("failed to open {}", lock_path.display()))?;
-        let deadline = Instant::now() + STORE_LOCK_TIMEOUT;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => return Ok(lock),
-                Err(TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        bail!(
-                            "timed out acquiring hook store lock {}",
-                            lock_path.display()
-                        );
-                    }
-                    std::thread::sleep(STORE_LOCK_RETRY);
-                }
-                Err(TryLockError::Error(error)) => {
-                    return Err(error)
-                        .with_context(|| format!("failed to lock {}", lock_path.display()));
-                }
-            }
-        }
+        lock_store(&self.path)
     }
 
     fn load(&self) -> Result<AgentHookSessionFile> {
@@ -461,7 +430,43 @@ impl AgentHookSessionStore {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<()> {
+/// Locks the state file at `path` until the returned file is dropped.
+pub(crate) fn lock_store(path: &Path) -> Result<File> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    // Keep a stable sibling inode: the JSON is replaced by rename, and
+    // unlinking the lock file would let another writer lock a different inode.
+    let lock_path = path.with_extension("lock");
+    let mut opts = File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let lock = opts
+        .open(&lock_path)
+        .with_context(|| format!("failed to open {}", lock_path.display()))?;
+    let deadline = Instant::now() + STORE_LOCK_TIMEOUT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    bail!(
+                        "timed out acquiring hook store lock {}",
+                        lock_path.display()
+                    );
+                }
+                std::thread::sleep(STORE_LOCK_RETRY);
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error)
+                    .with_context(|| format!("failed to lock {}", lock_path.display()));
+            }
+        }
+    }
+}
+
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         fs::DirBuilder::new()
@@ -476,7 +481,7 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
     }
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut opts = File::options();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -690,19 +695,24 @@ fn process_running_since(pid: u32, seen_at: f64) -> bool {
 }
 
 /// A zombie or dead process (`/proc/<pid>/stat` field 3) still has its start time.
-fn process_is_dead(stat: &str) -> bool {
+pub(crate) fn process_is_dead(stat: &str) -> bool {
     stat.rfind(')')
         .and_then(|end| stat.get(end + 2..))
         .and_then(|rest| rest.split_whitespace().next())
         .is_some_and(|state| matches!(state, "Z" | "X" | "x"))
 }
 
-/// Seconds after boot the process started (`/proc/<pid>/stat` field 22, in
-/// USER_HZ ticks, which Linux fixes at 100 for user space).
-fn process_start_seconds(stat: &str) -> Option<f64> {
+/// When the process started, in USER_HZ ticks after boot (`/proc/<pid>/stat`
+/// field 22).
+pub(crate) fn process_start_ticks(stat: &str) -> Option<u64> {
     let after_name = stat.get(stat.rfind(')')? + 2..)?;
-    let ticks: u64 = after_name.split_whitespace().nth(19)?.parse().ok()?;
-    Some(ticks as f64 / 100.0)
+    after_name.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Seconds after boot the process started. Linux fixes USER_HZ at 100 for user
+/// space.
+fn process_start_seconds(stat: &str) -> Option<f64> {
+    process_start_ticks(stat).map(|ticks| ticks as f64 / 100.0)
 }
 
 fn boot_time_seconds() -> Option<f64> {
@@ -861,7 +871,7 @@ pub(crate) fn now_seconds() -> f64 {
         .unwrap_or_default()
 }
 
-fn state_dir() -> PathBuf {
+pub(crate) fn state_dir() -> PathBuf {
     if let Some(dir) = dirs::state_dir() {
         return dir.join("limux");
     }

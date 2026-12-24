@@ -39,6 +39,19 @@
         "matcher": "*"
       }
     ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ \"${LIMUX_CLAUDE_HOOKS_DISABLED:-}\" != \"1\" ] && limux --json hooks claude stop-failure || echo '{\"continue\":true,\"suppressOutput\":false}'",
+            "statusMessage": "Limux Claude session restore",
+            "timeout": 5
+          }
+        ],
+        "matcher": "*"
+      }
+    ],
     "Notification": [
       {
         "hooks": [
