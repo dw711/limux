@@ -561,6 +561,19 @@ fn build_general_page(input: &SettingsEditorInput) -> gtk::Widget {
     workspace_path_row.set_activatable_widget(Some(&workspace_path_switch));
     group.add(&workspace_path_row);
 
+    let workspace_status_row = adw::ActionRow::builder()
+        .title("Show git branch and ports")
+        .subtitle("Display the current branch and listening ports of each workspace")
+        .build();
+    workspace_status_row.set_title_lines(1);
+    workspace_status_row.set_subtitle_lines(2);
+    let workspace_status_switch = gtk::Switch::new();
+    workspace_status_switch.set_active(input.config.borrow().appearance.show_workspace_status);
+    workspace_status_switch.set_valign(gtk::Align::Center);
+    workspace_status_row.add_suffix(&workspace_status_switch);
+    workspace_status_row.set_activatable_widget(Some(&workspace_status_switch));
+    group.add(&workspace_status_row);
+
     let keep_workspace_open_row = adw::ActionRow::builder()
         .title("Keep workspace open")
         .subtitle("Keep the workspace available after its final terminal exits")
@@ -850,6 +863,27 @@ fn build_general_page(input: &SettingsEditorInput) -> gtk::Widget {
             })
             .appearance
             .show_workspace_path;
+            if switch.is_active() != effective {
+                syncing.set(true);
+                switch.set_active(effective);
+                syncing.set(false);
+            }
+        });
+    }
+    {
+        let config = input.config.clone();
+        let on_changed = input.on_config_changed.clone();
+        let syncing = Rc::new(Cell::new(false));
+        workspace_status_switch.connect_active_notify(move |switch| {
+            if syncing.get() {
+                return;
+            }
+            let show_workspace_status = switch.is_active();
+            let effective = apply_config_change(&config, &*on_changed, move |c| {
+                c.appearance.show_workspace_status = show_workspace_status;
+            })
+            .appearance
+            .show_workspace_status;
             if switch.is_active() != effective {
                 syncing.set(true);
                 switch.set_active(effective);

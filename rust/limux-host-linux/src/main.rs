@@ -26,6 +26,7 @@ mod terminal_font;
 mod window;
 mod workspace_color;
 mod workspace_group;
+mod workspace_probe;
 mod x11_cursor_errors;
 
 use adw::prelude::*;

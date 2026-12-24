@@ -34,6 +34,7 @@ mod gui_hooks;
 mod navigation_notifications;
 mod session_persistence;
 mod sidebar_groups;
+mod workspace_status;
 pub(crate) use navigation_notifications::find_gl_area;
 use navigation_notifications::*;
 pub(crate) use session_persistence::request_session_save;
@@ -80,6 +81,8 @@ struct Workspace {
     autostart_command: Rc<RefCell<Option<String>>>,
     /// Path label shown below workspace name in sidebar.
     path_label: gtk::Label,
+    /// Git branch and listening ports shown at the bottom of the sidebar row.
+    status_line: workspace_status::StatusLine,
     /// The workspace indicator pill in the top bar.
     indicator_button: gtk::Button,
     /// The unread dot inside the indicator pill.
@@ -1764,6 +1767,15 @@ const BASE_CSS: &str = r#"
 .limux-sidebar-list row:selected .limux-ws-path {
     color: alpha(@window_fg_color, 0.45);
 }
+.limux-ws-branch,
+.limux-ws-ports {
+    color: alpha(@window_fg_color, 0.45);
+    font-size: 11px;
+}
+.limux-sidebar-list row:selected .limux-ws-branch,
+.limux-sidebar-list row:selected .limux-ws-ports {
+    color: alpha(@window_fg_color, 0.6);
+}
 .limux-content {
     background-color: @window_bg_color;
 }
@@ -2724,6 +2736,7 @@ pub fn build_window(app: &adw::Application) {
     // Realize every restored tab so background agents come back on their own.
     // Without this, a restored session stays dead until its tab is clicked.
     schedule_startup_eager_restore(&state);
+    workspace_status::start(&state);
 
     // Ask the compositor for server-side decorations when it supports the
     // KDE server-decoration protocol (see the header-bar decision above).
@@ -3403,6 +3416,7 @@ fn handle_config_change(
     if updated.appearance.show_workspace_path != previous.appearance.show_workspace_path {
         sync_workspace_path_visibility(state, updated.appearance.show_workspace_path);
     }
+    workspace_status::sync_visibility(state, updated.appearance.show_workspace_status);
     if previous.interface.window_controls_side != updated.interface.window_controls_side
         || previous.interface.show_top_bar != updated.interface.show_top_bar
         || previous.interface.show_workspace_indicators
@@ -5782,6 +5796,7 @@ fn promote_tab_to_workspace(
             name: seed.name.clone(),
             root: root.clone().upcast(),
             split_container,
+            status_line: workspace_status::StatusLine::append_to(&row),
             sidebar_row: row,
             name_label,
             favorite_button,
@@ -6510,6 +6525,7 @@ fn break_tabs_into_new_workspace(
             name: seed.name.clone(),
             root: root.clone().upcast(),
             split_container: split_container.clone(),
+            status_line: workspace_status::StatusLine::append_to(&row),
             sidebar_row: row,
             name_label,
             favorite_button,
@@ -8248,6 +8264,7 @@ fn add_workspace_with_initial_command_mode(
         name: workspace.name.clone(),
         root,
         split_container,
+        status_line: workspace_status::StatusLine::append_to(&row),
         sidebar_row: row.clone(),
         name_label,
         favorite_button,
