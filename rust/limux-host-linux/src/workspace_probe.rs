@@ -33,13 +33,23 @@ pub fn tab_processes() -> HashMap<String, TabProcesses> {
     scan_processes(Path::new("/proc"), std::process::id())
 }
 
-/// The checked-out branch of the repository containing `directory`, or a short
-/// commit when HEAD is detached.
-pub fn git_branch(directory: &Path) -> Option<String> {
-    let git_dir = directory
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Checkout {
+    /// The top directory of the working tree.
+    pub root: PathBuf,
+    /// The checked-out branch, or a short commit when HEAD is detached.
+    pub branch: String,
+}
+
+/// What is checked out in the repository containing `directory`.
+pub fn git_checkout(directory: &Path) -> Option<Checkout> {
+    let (root, git_dir) = directory
         .ancestors()
-        .find_map(|ancestor| resolve_git_dir(&ancestor.join(".git")))?;
-    parse_head(&read_git_file(&git_dir.join("HEAD"))?)
+        .find_map(|ancestor| Some((ancestor, resolve_git_dir(&ancestor.join(".git"))?)))?;
+    Some(Checkout {
+        root: root.to_path_buf(),
+        branch: parse_head(&read_git_file(&git_dir.join("HEAD"))?)?,
+    })
 }
 
 /// Read a small regular file. Anything else, such as a FIFO, could block for
@@ -263,9 +273,17 @@ mod tests {
             "gitdir: ../repo/.git/worktrees/fix\n",
         );
 
-        assert_eq!(git_branch(&repo.join("src/deep")).as_deref(), Some("main"));
-        assert_eq!(git_branch(&dir.path().join("fix")).as_deref(), Some("fix"));
-        assert_eq!(git_branch(dir.path()), None);
+        let checkout = |root: PathBuf, branch: &str| Checkout {
+            root,
+            branch: branch.to_string(),
+        };
+        assert_eq!(
+            git_checkout(&repo.join("src/deep")),
+            Some(checkout(repo.clone(), "main"))
+        );
+        let worktree = dir.path().join("fix");
+        assert_eq!(git_checkout(&worktree), Some(checkout(worktree, "fix")));
+        assert_eq!(git_checkout(dir.path()), None);
     }
 
     #[test]
@@ -287,7 +305,7 @@ mod tests {
         let root = dir.path().to_path_buf();
         std::thread::spawn(move || {
             for name in ["pointer", "pipe"] {
-                let _ = sender.send(git_branch(&root.join(name)));
+                let _ = sender.send(git_checkout(&root.join(name)).map(|found| found.branch));
             }
             let _ = sender.send(read_git_file(&root.join("large/.git/HEAD")));
         });

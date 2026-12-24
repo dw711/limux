@@ -14,8 +14,8 @@ use gtk4 as gtk;
 use super::{State, Workspace};
 use crate::app_config::AppConfig;
 use crate::pane;
-use crate::pull_request::{self, PullRequest, PullRequestState};
-use crate::workspace_probe::{self, TabProcesses};
+use crate::pull_request::{self, Lookup, PullRequest, PullRequestState};
+use crate::workspace_probe::{self, Checkout, TabProcesses};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// Ports beyond this many are only listed in the tooltip.
@@ -253,11 +253,10 @@ fn look_up_branch(state: &State, workspace: &Workspace, directory: PathBuf) {
     let state = Rc::downgrade(state);
     let workspace_id = workspace.id.clone();
     glib::MainContext::default().spawn_local(async move {
-        let looked_in = directory.clone();
-        let branch =
-            gtk::gio::spawn_blocking(move || workspace_probe::git_branch(&looked_in)).await;
+        let checkout =
+            gtk::gio::spawn_blocking(move || workspace_probe::git_checkout(&directory)).await;
         running.set(false);
-        let (Some(state), Ok(branch)) = (state.upgrade(), branch) else {
+        let (Some(state), Ok(checkout)) = (state.upgrade(), checkout) else {
             return;
         };
         if !is_wanted(&state) {
@@ -269,11 +268,12 @@ fn look_up_branch(state: &State, workspace: &Workspace, directory: PathBuf) {
             .iter()
             .find(|workspace| workspace.id == workspace_id)
         {
-            workspace.status_line.show_branch(branch.as_deref());
+            let branch = checkout.as_ref().map(|checkout| checkout.branch.as_str());
+            workspace.status_line.show_branch(branch);
             let show = app_state.config.borrow().appearance.show_pull_requests;
-            let pull_request = branch
+            let pull_request = checkout
                 .filter(|_| show)
-                .and_then(|branch| pull_request_of(&app_state.pull_requests, (directory, branch)));
+                .and_then(|checkout| pull_request_of(&app_state.pull_requests, checkout));
             workspace
                 .status_line
                 .show_pull_request(pull_request.as_ref());
@@ -285,14 +285,17 @@ fn look_up_branch(state: &State, workspace: &Workspace, directory: PathBuf) {
 /// shows its result at a later refresh.
 fn pull_request_of(
     pull_requests: &Rc<RefCell<pull_request::PullRequests>>,
-    branch: (PathBuf, String),
+    checkout: Checkout,
 ) -> Option<PullRequest> {
-    let (known, look_up) = pull_requests.borrow_mut().get(&branch, Instant::now());
+    let (known, look_up) = pull_requests.borrow_mut().get(&checkout, Instant::now());
     if look_up {
         let pull_requests = pull_requests.clone();
         glib::MainContext::default().spawn_local(async move {
-            let result = pull_request::look_up(&branch.0).await;
-            pull_requests.borrow_mut().finish(&branch, result);
+            let asked = checkout.clone();
+            let result = gtk::gio::spawn_blocking(move || pull_request::look_up(&asked)).await;
+            pull_requests
+                .borrow_mut()
+                .finish(&checkout, result.unwrap_or(Lookup::Failed));
         });
     }
     known

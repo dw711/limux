@@ -1,18 +1,25 @@
 //! The GitHub pull request of a branch, looked up with the user's own `gh`.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use gtk::gio;
-use gtk::glib;
-use gtk4 as gtk;
+use gtk4::glib;
 use serde::Deserialize;
+
+use crate::workspace_probe::{self, Checkout};
 
 /// How long an answer is shown before `gh` is asked again.
 const REFRESH_AFTER: Duration = Duration::from_secs(180);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Lookups that can run at the same time, so that one that hangs does not hold
+/// up the other workspaces.
+const MAX_LOOKUPS: usize = 3;
+const MAX_ANSWER_LEN: u64 = 1024 * 1024;
 /// Branches not seen for this long are forgotten.
 const FORGET_AFTER: Duration = Duration::from_secs(3600);
 
@@ -56,39 +63,96 @@ pub enum Lookup {
     Unavailable,
 }
 
-/// Ask `gh` for the pull request of the branch checked out in `directory`.
-pub async fn look_up(directory: &Path) -> Lookup {
-    let launcher = gio::SubprocessLauncher::new(
-        gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
-    );
-    launcher.set_cwd(directory);
-    launcher.setenv("GH_PROMPT_DISABLED", "1", true);
-    launcher.setenv("GH_NO_UPDATE_NOTIFIER", "1", true);
-    launcher.setenv("NO_COLOR", "1", true);
-    let command = [
-        "gh",
-        "pr",
-        "view",
-        "--json",
-        "number,title,url,state,isDraft",
-    ];
-    let process = match launcher.spawn(&command.map(OsStr::new)) {
-        Ok(process) => process,
+/// Ask `gh` for the pull request of a branch. This blocks, so call it off the
+/// GTK thread.
+pub fn look_up(checkout: &Checkout) -> Lookup {
+    let mut command = Command::new("gh");
+    command
+        .args(["pr", "view", "--json", "number,title,url,state,isDraft"])
+        .current_dir(&checkout.root)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1");
+    // An AppImage must not lend its own libraries to `gh` and `git`.
+    for (name, value) in crate::original_child_environment() {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
+    let lookup = match run(command, LOOKUP_TIMEOUT) {
+        Ok(Some((success, stdout, stderr))) => read_answer(success, &stdout, &stderr),
+        Ok(None) => Lookup::Failed,
         // The directory can also be gone, which says nothing about `gh`.
-        Err(_) if glib::find_program_in_path("gh").is_none() => return Lookup::Unavailable,
-        Err(_) => return Lookup::Failed,
+        Err(_) if glib::find_program_in_path("gh").is_none() => Lookup::Unavailable,
+        Err(_) => Lookup::Failed,
     };
-    let output =
-        glib::future_with_timeout(LOOKUP_TIMEOUT, process.communicate_utf8_future(None)).await;
-    let Ok(Ok((stdout, stderr))) = output else {
-        process.force_exit();
-        return Lookup::Failed;
+    // `gh` looks at the branch itself, which can have changed meanwhile.
+    if workspace_probe::git_checkout(&checkout.root).as_ref() == Some(checkout) {
+        lookup
+    } else {
+        Lookup::Failed
+    }
+}
+
+/// Run a command to its end and return whether it succeeded and what it wrote.
+/// `None` means that it took too long. Nothing it started is left behind.
+fn run(mut command: Command, limit: Duration) -> std::io::Result<Option<(bool, String, String)>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()?;
+    let group = child.id() as libc::pid_t;
+    // Read while it runs, so that a long answer cannot block it.
+    let stdout = read_in_background(child.stdout.take());
+    let stderr = read_in_background(child.stderr.take());
+
+    let deadline = Instant::now() + limit;
+    let finished = loop {
+        // Look without reaping: the group keeps its number until then.
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: `info` is valid for writes, and the child is ours.
+        let looked = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        // SAFETY: zeroed or filled in by `waitid`, and valid either way.
+        if looked == 0 && unsafe { info.assume_init().si_pid() } != 0 {
+            break true;
+        }
+        if looked != 0 || Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(POLL_INTERVAL);
     };
-    read_answer(
-        process.is_successful(),
-        stdout.as_deref().unwrap_or_default(),
-        stderr.as_deref().unwrap_or_default(),
-    )
+    // SAFETY: signals only the group that this child was started in.
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+    let status = child.wait()?;
+    let (stdout, stderr) = (stdout.join(), stderr.join());
+    Ok(finished.then(|| {
+        (
+            status.success(),
+            stdout.unwrap_or_default(),
+            stderr.unwrap_or_default(),
+        )
+    }))
+}
+
+fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = pipe {
+            // What could be read so far is enough.
+            let _ = pipe.take(MAX_ANSWER_LEN).read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
 }
 
 fn read_answer(success: bool, stdout: &str, stderr: &str) -> Lookup {
@@ -126,29 +190,27 @@ fn read_answer(success: bool, stdout: &str, stderr: &str) -> Lookup {
     })
 }
 
-type Branch = (PathBuf, String);
-
 struct Known {
     pull_request: Option<PullRequest>,
     asked_at: Option<Instant>,
     wanted_at: Instant,
 }
 
-/// What is known about the branches in use. One lookup runs at a time.
+/// What is known about the branches in use.
 #[derive(Default)]
 pub struct PullRequests {
-    known: HashMap<Branch, Known>,
-    lookup_running: bool,
+    known: HashMap<Checkout, Known>,
+    lookups_running: usize,
     unavailable: bool,
 }
 
 impl PullRequests {
     /// The pull request known for a branch, and whether to look it up now. The
     /// caller then has to report the result to `finish`.
-    pub fn get(&mut self, branch: &Branch, now: Instant) -> (Option<PullRequest>, bool) {
+    pub fn get(&mut self, checkout: &Checkout, now: Instant) -> (Option<PullRequest>, bool) {
         self.known
             .retain(|_, known| now.duration_since(known.wanted_at) < FORGET_AFTER);
-        let known = self.known.entry(branch.clone()).or_insert(Known {
+        let known = self.known.entry(checkout.clone()).or_insert(Known {
             pull_request: None,
             asked_at: None,
             wanted_at: now,
@@ -157,17 +219,17 @@ impl PullRequests {
         let outdated = known
             .asked_at
             .is_none_or(|asked_at| now.duration_since(asked_at) >= REFRESH_AFTER);
-        let look_up = outdated && !self.lookup_running && !self.unavailable;
+        let look_up = outdated && self.lookups_running < MAX_LOOKUPS && !self.unavailable;
         if look_up {
-            self.lookup_running = true;
+            self.lookups_running += 1;
             known.asked_at = Some(now);
         }
         (known.pull_request.clone(), look_up)
     }
 
-    pub fn finish(&mut self, branch: &Branch, lookup: Lookup) {
-        self.lookup_running = false;
-        let Some(known) = self.known.get_mut(branch) else {
+    pub fn finish(&mut self, checkout: &Checkout, lookup: Lookup) {
+        self.lookups_running -= 1;
+        let Some(known) = self.known.get_mut(checkout) else {
             return;
         };
         match lookup {
@@ -219,14 +281,42 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_hangs_is_stopped_with_what_it_started() {
+        let shell = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let done = run(shell("echo out; echo err >&2; exit 3"), LOOKUP_TIMEOUT).unwrap();
+        let expected = (false, "out\n".to_string(), "err\n".to_string());
+        assert_eq!(done, Some(expected));
+
+        // Both keep the pipe open, one of them beyond the command's own end.
+        let started = Instant::now();
+        let left = run(shell("sleep 30 & echo out"), LOOKUP_TIMEOUT).unwrap();
+        assert_eq!(left.map(|(success, ..)| success), Some(true));
+        let hung = run(shell("sleep 30 & sleep 30"), Duration::from_millis(200)).unwrap();
+        assert_eq!(hung, None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(run(Command::new("/nonexistent"), LOOKUP_TIMEOUT).is_err());
+    }
+
+    #[test]
     fn a_branch_is_looked_up_once_until_its_answer_is_old() {
         let mut all = PullRequests::default();
         let start = Instant::now();
-        let one = (PathBuf::from("/a"), "one".to_string());
-        let two = (PathBuf::from("/a"), "two".to_string());
+        let checkout = |branch: &str| Checkout {
+            root: "/a".into(),
+            branch: branch.to_string(),
+        };
+        let (one, two) = (checkout("one"), checkout("two"));
 
         assert_eq!(all.get(&one, start), (None, true));
-        assert_eq!(all.get(&two, start), (None, false), "one at a time");
+        assert_eq!(all.get(&one, start), (None, false), "already asked");
+        for other in ["three", "four"] {
+            assert!(all.get(&checkout(other), start).1);
+        }
+        assert_eq!(all.get(&two, start), (None, false), "enough at a time");
         all.finish(&one, found(7));
         assert_eq!(all.get(&two, start), (None, true));
         all.finish(&two, Lookup::Absent);
