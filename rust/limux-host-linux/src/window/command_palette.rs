@@ -1,5 +1,6 @@
 //! Command palette: find and run a command, or go to a workspace or tab.
 
+use super::agent_launcher::{self, AgentLaunch};
 use super::overlay_panel::PanelKind;
 use super::*;
 
@@ -15,6 +16,7 @@ enum Action {
     OpenSettings,
     RenameWorkspace,
     MarkAllRead,
+    StartAgents(AgentLaunch),
     GoTo(DesktopNotificationTarget),
 }
 
@@ -227,6 +229,12 @@ fn collect_items(state: &State) -> Vec<Item> {
         hint: String::new(),
         action,
     }));
+    items.extend(AgentLaunch::ALL.map(|launch| Item {
+        title: launch.title().to_string(),
+        detail: String::new(),
+        hint: String::new(),
+        action: Action::StartAgents(launch),
+    }));
     items.extend(shortcut_items(&state.borrow().shortcuts, focused));
     items
 }
@@ -397,6 +405,7 @@ fn run(state: &State, action: &Action) {
             }
         }
         Action::MarkAllRead => notification_panel::mark_everything_read(state),
+        Action::StartAgents(launch) => agent_launcher::start(state, *launch),
         Action::GoTo(target) => activate_desktop_notification_target(state, target, None),
     }
 }

@@ -304,3 +304,24 @@ fn a_dispatch_that_cannot_work_leaves_nothing_behind() {
     assert!(fixture.requests("workspace.create").is_empty());
     assert_eq!(fixture.json(&["list"])["workers"], json!([]));
 }
+
+// The app's own button starts the coordinator in the terminal it just opened.
+#[test]
+fn a_coordinator_can_start_in_this_terminal() {
+    let fixture = Fixture::new();
+    let folder = fixture.folder();
+    let output = fixture
+        .cli()
+        .args(["coordinator", "start", "--here", "--cwd"])
+        .arg(&folder)
+        .arg("Fix the docs")
+        .output()
+        .unwrap();
+    // The agent took the place of the command, and its input is empty.
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let started = std::fs::read_to_string(fixture.home().join("started")).unwrap();
+    assert!(started.starts_with(&format!("{}\n\n", folder.display())));
+    assert!(started.contains("Fix the docs"), "{started}");
+    assert!(started.contains("coordinator dispatch"), "{started}");
+    assert!(fixture.requests("workspace.create").is_empty());
+}

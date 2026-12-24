@@ -380,8 +380,9 @@ Agent integrations:
       of its own. Needs no tmux. Run it in a Limux terminal.
   coordinator <subcommand> ...
       Sends agents off into different folders, each in a workspace of its own.
-      start [--agent <name>] [--agent-arg <arg>]... [--cwd <path>] [--task-file <path|->] [--dry-run] [<task>]
-          Opens an agent that already knows how to coordinate.
+      start [--agent <name>] [--agent-arg <arg>]... [--cwd <path>] [--task-file <path|->] [--here] [--dry-run] [<task>]
+          Opens an agent that already knows how to coordinate, in a workspace of
+          its own or, with --here, in this terminal.
       guide
           Prints those instructions, for an agent that is already running.
       dispatch <folder> [--agent claude|codex|opencode|gemini|agy] [--name <name>] [--worktree <branch>]

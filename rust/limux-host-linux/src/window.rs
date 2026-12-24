@@ -30,6 +30,7 @@ use crate::split_tree::{self, SplitTreeContainer};
 use crate::workspace_color::{self, WorkspaceColor};
 use crate::workspace_group::{Placement, RowRef, SidebarLayout};
 
+mod agent_launcher;
 mod command_palette;
 mod gui_hooks;
 mod navigation_notifications;
@@ -1761,6 +1762,29 @@ const BASE_CSS: &str = r#"
 .limux-sidebar-notifications-btn {
     margin-left: 0;
 }
+.limux-sidebar-agents-btn {
+    margin: 2px 6px 6px 0;
+}
+.limux-sidebar-agents-btn > button {
+    background: transparent;
+    color: alpha(@window_fg_color, 0.55);
+    border: 1px solid alpha(@window_fg_color, 0.09);
+    border-radius: 6px;
+    padding: 3px 8px;
+    min-height: 0;
+    min-width: 0;
+    transition: all 150ms ease;
+}
+.limux-sidebar-agents-btn > button:hover,
+.limux-sidebar-agents-btn > button:checked {
+    background: alpha(@window_fg_color, 0.07);
+    color: alpha(@window_fg_color, 0.9);
+    border-color: alpha(@window_fg_color, 0.16);
+}
+.limux-sidebar-agents-btn > button image {
+    -gtk-icon-size: 13px;
+    opacity: 0.72;
+}
 .limux-sidebar-notifications-btn.limux-has-unread {
     color: @window_fg_color;
 }
@@ -2254,6 +2278,8 @@ pub fn build_window(app: &adw::Application) {
     let notification_button = notification_panel::NotificationButton::new();
     let sidebar_footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     sidebar_footer.append(&ssh_button);
+    let agents_button = agent_launcher::build_button();
+    sidebar_footer.append(&agents_button);
     sidebar_footer.append(notification_button.widget());
     sidebar.append(&sidebar_footer);
 
@@ -2341,6 +2367,7 @@ pub fn build_window(app: &adw::Application) {
 
     {
         let state = state.clone();
+        agent_launcher::connect_button(&agents_button, &state);
         ssh_button.connect_clicked(move |_| {
             show_ssh_dialog(&state);
         });

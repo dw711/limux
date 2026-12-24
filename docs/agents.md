@@ -86,6 +86,8 @@ Start an agent that already knows how to coordinate, and tell it what you want:
 limux coordinator start --cwd ~/src "Fix the login bug in api and update the docs in web"
 ```
 
+The button with two people at the bottom of the sidebar does the same without a task: choose **Start Agent Coordinator**, and tell the agent what you want once it is there. It works in the folder of the current workspace. The entry is in the command palette too.
+
 To use an agent that is already running in Limux, ask it to run `limux coordinator guide` and follow what it prints. You can also run the commands yourself:
 
 ```bash
@@ -157,6 +159,8 @@ limux --json agent-team --dry-run   # see agents_md_preview
 limux claude-teams                       # takes the same arguments as claude
 limux claude-teams --model opus "Review this branch with three teammates"
 ```
+
+The button at the bottom of the sidebar and the command palette have it as **Start Claude Code Team**.
 
 Teammates share a column to the right of the lead, and the keyboard stays with the lead. When the column is full, the next teammate opens in a tab. Click a pane to talk to its teammate. A pane closes when its teammate ends, and stays open if it failed.
 

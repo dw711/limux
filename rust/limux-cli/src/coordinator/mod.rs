@@ -223,7 +223,7 @@ async fn start(client: &mut Client, args: &[String]) -> Result<(Value, String)> 
     let (options, task) = split_text_args(
         args,
         &["--agent", "--agent-arg", "--cwd", "--task-file"],
-        &["--dry-run"],
+        &["--dry-run", "--here"],
     );
     let task = read_task(task?, &options)?;
     let (agent, executable) = resolve_agent(&options)?;
@@ -241,6 +241,11 @@ async fn start(client: &mut Client, args: &[String]) -> Result<(Value, String)> 
         ));
     }
     check_installed(&executable)?;
+    if parse_flag(&options, "--here") {
+        env::set_current_dir(&cwd).with_context(|| format!("failed to enter {}", cwd.display()))?;
+        let extra = agent_args(&options);
+        return Err(exec_coordinator(agent, &executable, &extra, &limux, prompt));
+    }
 
     let store = WorkerStore::new(&client.socket);
     crate::agent_hooks::ensure_private_dir(store.dir())?;
@@ -276,6 +281,22 @@ async fn start(client: &mut Client, args: &[String]) -> Result<(Value, String)> 
     ))
 }
 
+/// Become the coordinator's agent. Returns only on failure.
+fn exec_coordinator(
+    agent: &str,
+    executable: &str,
+    extra: &[String],
+    limux: &str,
+    prompt: String,
+) -> anyhow::Error {
+    // What only looks. Sending agents out and typing to them stays a decision
+    // that the agent's own permission rules put to the user.
+    let allowed =
+        ["guide", "list", "wait", "read"].map(|name| format!("{limux} coordinator {name}"));
+    let arguments = agent_arguments(agent, extra, &allowed, prompt);
+    exec_agent(executable, arguments, None)
+}
+
 /// What the terminal of a new workspace runs. Not for users.
 fn launch(client: &Client, args: &[String]) -> Result<(Value, String)> {
     let args = checked_launch_args(args)?;
@@ -285,12 +306,8 @@ fn launch(client: &Client, args: &[String]) -> Result<(Value, String)> {
         let prompt = fs::read_to_string(&prompt_file)
             .with_context(|| format!("failed to read {prompt_file}"))?;
         let _ = fs::remove_file(&prompt_file);
-        // What only looks. Sending agents out and typing to them stays a
-        // decision that the agent's own permission rules put to the user.
-        let allowed =
-            ["guide", "list", "wait", "read"].map(|name| format!("{limux} coordinator {name}"));
-        let arguments = agent_arguments(agent, &agent_args(&args), &allowed, prompt);
-        return Err(exec_agent(&executable, arguments, None));
+        let extra = agent_args(&args);
+        return Err(exec_coordinator(agent, &executable, &extra, &limux, prompt));
     }
 
     let name = args
