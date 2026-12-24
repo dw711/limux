@@ -8173,40 +8173,33 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                     }
                     let _ = reply.send(Ok(payload));
                 }
-                crate::control_bridge::BrowserControlAction::Back => {
-                    let _ = browser_target.go_back();
-                    request_session_save(state);
-                    let current_url = browser_target
-                        .current_uri()
-                        .unwrap_or_else(|| "about:blank".to_string());
-                    if let Some(map) = payload.as_object_mut() {
-                        map.insert("url".to_string(), serde_json::Value::String(current_url));
-                        map.insert("ok".to_string(), serde_json::Value::Bool(true));
-                    }
-                    let _ = reply.send(Ok(payload));
-                }
-                crate::control_bridge::BrowserControlAction::Forward => {
-                    let _ = browser_target.go_forward();
-                    request_session_save(state);
-                    let current_url = browser_target
-                        .current_uri()
-                        .unwrap_or_else(|| "about:blank".to_string());
-                    if let Some(map) = payload.as_object_mut() {
-                        map.insert("url".to_string(), serde_json::Value::String(current_url));
-                        map.insert("ok".to_string(), serde_json::Value::Bool(true));
-                    }
-                    let _ = reply.send(Ok(payload));
-                }
-                crate::control_bridge::BrowserControlAction::Reload => {
-                    let _ = browser_target.reload();
-                    let current_url = browser_target
-                        .current_uri()
-                        .unwrap_or_else(|| "about:blank".to_string());
-                    if let Some(map) = payload.as_object_mut() {
-                        map.insert("url".to_string(), serde_json::Value::String(current_url));
-                        map.insert("ok".to_string(), serde_json::Value::Bool(true));
-                    }
-                    let _ = reply.send(Ok(payload));
+                action @ (crate::control_bridge::BrowserControlAction::Back
+                | crate::control_bridge::BrowserControlAction::Forward
+                | crate::control_bridge::BrowserControlAction::Reload) => {
+                    let state = state.clone();
+                    let target = browser_target.clone();
+                    browser_target.before_navigation(move |free| {
+                        if let Err(error) = free {
+                            let _ = reply.send(Err(error));
+                            return;
+                        }
+                        let _ = match action {
+                            crate::control_bridge::BrowserControlAction::Back => target.go_back(),
+                            crate::control_bridge::BrowserControlAction::Forward => {
+                                target.go_forward()
+                            }
+                            _ => target.reload(),
+                        };
+                        request_session_save(&state);
+                        let current_url = target
+                            .current_uri()
+                            .unwrap_or_else(|| "about:blank".to_string());
+                        if let Some(map) = payload.as_object_mut() {
+                            map.insert("url".to_string(), serde_json::Value::String(current_url));
+                            map.insert("ok".to_string(), serde_json::Value::Bool(true));
+                        }
+                        let _ = reply.send(Ok(payload));
+                    });
                 }
             }
         }
