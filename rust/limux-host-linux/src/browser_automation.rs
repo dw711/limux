@@ -36,6 +36,15 @@ pub enum PageRequest {
     Screenshot {
         full_page: bool,
     },
+    /// What the page wrote to its console, or its uncaught errors.
+    Log(LogRequest),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LogRequest {
+    Console,
+    Errors,
+    Clear,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -119,6 +128,9 @@ impl PageRequest {
             "eval" | "addscript" => required_text(params, "script")
                 .map(|script| Self::Evaluate { script })
                 .map_err(|message| invalid(method, &message)),
+            "console.list" => Ok(Self::Log(LogRequest::Console)),
+            "errors.list" => Ok(Self::Log(LogRequest::Errors)),
+            "console.clear" => Ok(Self::Log(LogRequest::Clear)),
             "wait" => parse_wait(params).map_err(|message| invalid(method, &message)),
             "screenshot" => read_param(params, &("full_page", &[], Kind::Flag, false))
                 .map(|full_page| Self::Screenshot {
@@ -241,6 +253,7 @@ pub use live::PageAutomation;
 #[cfg(feature = "webkit")]
 mod live {
     use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
     use std::rc::Rc;
     use std::time::Instant;
 
@@ -253,6 +266,11 @@ mod live {
 
     const PAGE_SCRIPT: &str = include_str!("browser_automation/page.js");
     const SCRIPT_WORLD: &str = "limux-automation";
+    const CONSOLE_SCRIPT: &str = include_str!("browser_automation/console.js");
+    const CONSOLE_HANDLER: &str = "limuxConsole";
+    /// Older messages are dropped beyond this many.
+    const MAX_LOG_ENTRIES: usize = 500;
+    const MAX_LOG_TEXT: usize = 4000;
 
     const POLL_INTERVAL: Duration = Duration::from_millis(50);
     /// How often a request looks for a dialog that holds the page up.
@@ -273,6 +291,33 @@ mod live {
         /// The address whose error page WebKit is about to show. It counts as
         /// one more load of that address.
         error_page: Rc<RefCell<Option<String>>>,
+        /// Console messages and errors, oldest first. `None` until the tab is
+        /// first used through the control socket.
+        log: Rc<RefCell<Option<VecDeque<LogEntry>>>>,
+    }
+
+    struct LogEntry {
+        uncaught: bool,
+        level: String,
+        text: String,
+        url: String,
+    }
+
+    impl LogEntry {
+        /// The page can send anything here, so take only what is expected.
+        fn parse(message: &str) -> Option<Self> {
+            let message: Value = serde_json::from_str(message).ok()?;
+            let field = |name: &str| {
+                let text = message[name].as_str()?;
+                Some(text.chars().take(MAX_LOG_TEXT).collect::<String>())
+            };
+            Some(Self {
+                uncaught: message["kind"] == "error",
+                level: field("level")?,
+                text: field("text")?,
+                url: field("url")?,
+            })
+        }
     }
 
     impl PageAutomation {
@@ -340,7 +385,69 @@ mod live {
                 dialog,
                 load_error,
                 error_page,
+                log: Rc::default(),
             }
+        }
+
+        /// Start to record the console of a tab that automation uses. Tabs
+        /// that only the user works with keep their console untouched.
+        pub fn record_console(&self, webview: &webkit6::WebView) {
+            if self.log.borrow().is_some() {
+                return;
+            }
+            let Some(content) = webview.user_content_manager() else {
+                return;
+            };
+            self.log.replace(Some(VecDeque::new()));
+            content.connect_script_message_received(Some(CONSOLE_HANDLER), {
+                let log = Rc::downgrade(&self.log);
+                move |_, message| {
+                    let (Some(log), Some(entry)) =
+                        (log.upgrade(), LogEntry::parse(&message.to_str()))
+                    else {
+                        return;
+                    };
+                    if let Some(log) = log.borrow_mut().as_mut() {
+                        if log.len() == MAX_LOG_ENTRIES {
+                            log.pop_front();
+                        }
+                        log.push_back(entry);
+                    };
+                }
+            });
+            content.register_script_message_handler(CONSOLE_HANDLER, None);
+            content.add_script(&webkit6::UserScript::new(
+                CONSOLE_SCRIPT,
+                webkit6::UserContentInjectedFrames::AllFrames,
+                webkit6::UserScriptInjectionTime::Start,
+                &[],
+                &[],
+            ));
+            // The page that is open already.
+            webview.evaluate_javascript(
+                CONSOLE_SCRIPT,
+                None,
+                None,
+                None::<&gtk::gio::Cancellable>,
+                |_| {},
+            );
+        }
+
+        fn read_log(&self, request: LogRequest) -> Value {
+            let mut log = self.log.borrow_mut();
+            let log = log.get_or_insert_with(VecDeque::new);
+            if request == LogRequest::Clear {
+                log.clear();
+                return json!({ "ok": true });
+            }
+            let uncaught = request == LogRequest::Errors;
+            let entries: Vec<_> = log
+                .iter()
+                .filter(|entry| entry.uncaught == uncaught)
+                .map(|entry| json!({"level": entry.level, "text": entry.text, "url": entry.url}))
+                .collect();
+            let name = if uncaught { "errors" } else { "entries" };
+            json!({ "count": entries.len(), name: entries })
         }
 
         /// The caller is about to load another page.
@@ -430,6 +537,11 @@ mod live {
                 }
                 PageRequest::Wait { condition, timeout } => {
                     self.wait(webview, &condition, timeout).await
+                }
+                PageRequest::Log(request) => {
+                    // Messages sent before this answer have arrived with it.
+                    self.settle(webview).await?;
+                    Ok(self.read_log(request))
                 }
                 PageRequest::Screenshot { full_page } => {
                     self.settle(webview).await?;
@@ -741,6 +853,7 @@ mod tests {
                     .build();
                 window.present();
                 let automation = PageAutomation::attach(&webview);
+                automation.record_console(&webview);
                 let page = Self {
                     webview,
                     automation,
@@ -930,6 +1043,41 @@ mod tests {
                 "browser.wait",
                 json!({"function": "document.title === 'Two'"}),
             );
+            page.close();
+        }
+
+        #[test]
+        #[ignore = "requires a graphical display"]
+        fn console_messages_and_errors_are_recorded() {
+            let page = Page::open(
+                "<title>One</title><script>\
+                 console.log('started', {port: 1}); console.warn('careful');\
+                 setTimeout(() => missing(), 0); Promise.reject(new Error('refused'));\
+                 </script>",
+            );
+            page.ok("browser.wait", json!({"load_state": "complete"}));
+            page.ok(
+                "browser.eval",
+                json!({"script": "new Promise(r => setTimeout(r, 50))"}),
+            );
+            let entries = page.ok("browser.console.list", json!({}))["entries"].clone();
+            assert_eq!(entries[0]["text"], "started {\"port\":1}");
+            assert_eq!(entries[1]["level"], "warn");
+            assert_eq!(entries.as_array().map(Vec::len), Some(2));
+
+            let errors = page.ok("browser.errors.list", json!({}))["errors"].clone();
+            let text = errors.to_string();
+            assert!(text.contains("missing"), "{text}");
+            assert!(
+                text.contains("Unhandled rejection: Error: refused"),
+                "{text}"
+            );
+
+            page.ok("browser.console.clear", json!({}));
+            page.ok("browser.eval", json!({"script": "console.error('later')"}));
+            let entries = page.ok("browser.console.list", json!({}))["entries"].clone();
+            assert_eq!(entries[0]["text"], "later");
+            assert_eq!(entries.as_array().map(Vec::len), Some(1));
             page.close();
         }
 

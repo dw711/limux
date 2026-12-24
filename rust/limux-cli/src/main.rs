@@ -331,6 +331,7 @@ Common commands:
                     is <visible|enabled|checked> <element>
                     find <role|text|label|placeholder|alt|title|testid> <value> [--name <text>] [--exact]
                     screenshot [--out <file>] [--full-page]
+                    console [list|clear] | errors
       Act:          click | dblclick | hover | focus | check | uncheck | scroll-into-view <element>
                     fill <element> <text> | type <element> <text> | select <element> <option>
                     press <key> [--selector <element>] | scroll [<element>] [--dx <n>] [--dy <n>]
@@ -4153,6 +4154,21 @@ fn browser_action_params(
     Ok(params)
 }
 
+fn browser_log_text(entries: &[Value]) -> String {
+    let lines: Vec<String> = entries
+        .iter()
+        .map(|entry| match entry {
+            Value::String(text) => text.clone(),
+            entry => format!(
+                "[{}] {}",
+                entry["level"].as_str().unwrap_or("log"),
+                entry["text"].as_str().unwrap_or_default()
+            ),
+        })
+        .collect();
+    lines.join("\n")
+}
+
 /// What a query found, as plain text.
 fn browser_value_text(payload: &Value, name: &str) -> String {
     match payload.get(name).or_else(|| payload.get("value")) {
@@ -4617,7 +4633,12 @@ async fn run_browser(
             let op = rest.first().cloned().unwrap_or_else(|| "list".to_string());
             let method = format!("browser.{}.{}", sub, op);
             let payload = browser_call(client, ws, Some(sid), &method, Map::new()).await?;
-            CommandOutput::Json(payload)
+            match payload.get("entries").or_else(|| payload.get("errors")) {
+                Some(Value::Array(entries)) if !local_json => {
+                    CommandOutput::Text(browser_log_text(entries))
+                }
+                _ => CommandOutput::Json(payload),
+            }
         }
         "highlight" => {
             let sid = surface

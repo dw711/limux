@@ -471,6 +471,7 @@ for regression in \
   browser_automation::tests::page::a_page_can_be_read_and_driven \
   browser_automation::tests::page::element_references_stay_valid_until_the_page_changes \
   browser_automation::tests::page::a_dialog_or_a_failed_load_is_reported \
+  browser_automation::tests::page::console_messages_and_errors_are_recorded \
   browser_automation::tests::page::scripts_return_values_promises_and_errors \
   pane::tests::double_clicking_empty_tab_strip_opens_and_focuses_terminal_tab \
   split_tree::tests::split_node_swaps_leaf_panes_and_locates_nearest_split_ratio \

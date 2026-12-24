@@ -74,14 +74,14 @@ dispatcher parity.
 
 **Still open (priority order):**
 
-- Browser cookies, frames, dialogs, downloads, console, network and state
+- Browser cookies, frames, dialogs, downloads, network and state
   commands. They exist in the core dispatcher only.
 
 **Browser automation:** `browser_automation.rs` checks a request and
 `browser_automation/page.js` carries it out in the page, in a script world of
 its own. It covers reading (`snapshot`, `get.*`, `is.*`, `find.*`), acting
 (`click`, `fill`, `type`, `press`, `select`, `check`, `scroll`, …), `wait`,
-`eval`, `storage.*` and `screenshot`. User guide: `docs/browser.md`.
+`eval`, `storage.*`, `screenshot`, `console.*` and `errors.list`. User guide: `docs/browser.md`.
 
 ### Phase 3 — `limux notify` + GUI toast/sidebar integration ✅
 `ControlCommand::CreateNotification` wired through the bridge into

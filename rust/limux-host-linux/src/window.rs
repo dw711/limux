@@ -8057,6 +8057,9 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                 )));
                 return;
             };
+            if let Some((_, _, opened)) = pane::browser_target_for_surface(&dest_pane, None) {
+                opened.record_console();
+            }
             let response = serde_json::json!({
                 "workspace_id": resolved.workspace_id,
                 "workspace_ref": workspace_ref(&resolved.workspace_id),
@@ -8098,6 +8101,7 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                 return;
             };
 
+            browser_target.record_console();
             match action {
                 crate::control_bridge::BrowserControlAction::Navigate { url } => {
                     let Some((_, updated_title)) =

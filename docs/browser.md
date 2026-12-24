@@ -54,6 +54,17 @@ limux browser "$tab" eval "document.title"
 limux browser "$tab" eval "fetch('/api/health').then(r => r.status)"
 ```
 
+## Console
+
+`console` prints what the page wrote to its console, and `errors` its uncaught errors and files that failed to load. Limux keeps the latest 500 messages, across pages, until `console clear`.
+
+```bash
+limux browser "$tab" errors
+# [error] TypeError: undefined is not an object (http://localhost:3000/app.js:12:5)
+```
+
+Recording starts when a `limux browser` command first uses the tab. For a tab you opened yourself, reload the page to see its earlier messages.
+
 ## Limits
 
 - Clicks and keys are events created by a script. Pages can tell them from real ones, `:hover` styles do not apply, and they cannot open a file picker or a new window.
@@ -61,4 +72,4 @@ limux browser "$tab" eval "fetch('/api/health').then(r => r.status)"
 - Frames from another site are not readable.
 - The browser keeps your sign-ins, and any program that can reach the Limux control socket can use pages as you. Web pages can also contain text meant to mislead an agent.
 - A snapshot shows passwords as dots, but `get value` returns them.
-- Cookies, downloads, network and console commands are not available in the app yet.
+- Commands for cookies, downloads, frames and the network are not available in the app yet.

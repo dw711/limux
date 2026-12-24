@@ -4138,6 +4138,28 @@ impl BrowserShortcutTarget {
         self.handles.is_page_editable()
     }
 
+    #[cfg(feature = "webkit")]
+    fn live(&self) -> Option<LiveBrowserHandles> {
+        match &self.handles {
+            BrowserHandles::Ready(handles) => Some(handles.as_ref().clone()),
+            BrowserHandles::Pending(pending) => {
+                match BrowserHandles::resolved_from_pending(pending) {
+                    Some(BrowserHandles::Ready(handles)) => Some(handles.as_ref().clone()),
+                    _ => None,
+                }
+            }
+            BrowserHandles::Unavailable(_) => None,
+        }
+    }
+
+    /// Record the page's console from now on, for a tab used by an agent.
+    pub fn record_console(&self) {
+        #[cfg(feature = "webkit")]
+        if let Some(live) = self.live() {
+            live.automation.record_console(&live.webview);
+        }
+    }
+
     /// Read or drive the page. `done` gets the result once the page answers.
     pub fn run_page_request(
         &self,
@@ -4147,17 +4169,7 @@ impl BrowserShortcutTarget {
     ) {
         #[cfg(feature = "webkit")]
         {
-            let live = match &self.handles {
-                BrowserHandles::Ready(handles) => Some(handles.as_ref().clone()),
-                BrowserHandles::Pending(pending) => {
-                    match BrowserHandles::resolved_from_pending(pending) {
-                        Some(BrowserHandles::Ready(handles)) => Some(handles.as_ref().clone()),
-                        _ => None,
-                    }
-                }
-                BrowserHandles::Unavailable(_) => None,
-            };
-            if let Some(live) = live {
+            if let Some(live) = self.live() {
                 // A tab that was never shown has not opened its page yet.
                 if let Some(uri) = live.load_state.take_first_map_uri() {
                     live.webview.load_uri(&uri);

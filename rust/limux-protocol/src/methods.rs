@@ -255,7 +255,7 @@ pub const HOST_ONLY_COMMAND_NAMES: [&str; 13] = [
     "gui_hook.clear",
 ];
 
-pub const GTK_BRIDGE_COMMAND_NAMES: [&str; 96] = [
+pub const GTK_BRIDGE_COMMAND_NAMES: [&str; 99] = [
     "system.ping",
     "system.identify",
     "system.capabilities",
@@ -349,6 +349,9 @@ pub const GTK_BRIDGE_COMMAND_NAMES: [&str; 96] = [
     "browser.highlight",
     "browser.addscript",
     "browser.addstyle",
+    "browser.console.list",
+    "browser.console.clear",
+    "browser.errors.list",
     "browser.storage.get",
     "browser.storage.set",
     "browser.storage.clear",
@@ -709,9 +712,9 @@ pub const ALL_METHOD_SPECS: [MethodSpec; 179] = [
     shared_spec("browser.addscript", MethodCategory::Browser, &[], &[]),
     core_only_spec("browser.addinitscript", MethodCategory::Browser, &[]),
     shared_spec("browser.addstyle", MethodCategory::Browser, &[], &[]),
-    core_only_spec("browser.console.list", MethodCategory::Browser, &[]),
-    core_only_spec("browser.console.clear", MethodCategory::Browser, &[]),
-    core_only_spec("browser.errors.list", MethodCategory::Browser, &[]),
+    shared_spec("browser.console.list", MethodCategory::Browser, &[], &[]),
+    shared_spec("browser.console.clear", MethodCategory::Browser, &[], &[]),
+    shared_spec("browser.errors.list", MethodCategory::Browser, &[], &[]),
     core_only_spec("browser.cookies.get", MethodCategory::Browser, &[]),
     core_only_spec("browser.cookies.set", MethodCategory::Browser, &[]),
     core_only_spec("browser.cookies.clear", MethodCategory::Browser, &[]),
