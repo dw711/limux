@@ -574,6 +574,24 @@ fn build_general_page(input: &SettingsEditorInput) -> gtk::Widget {
     workspace_status_row.set_activatable_widget(Some(&workspace_status_switch));
     group.add(&workspace_status_row);
 
+    let pull_request_row = adw::ActionRow::builder()
+        .title("Show pull requests")
+        .subtitle("Display the GitHub pull request of the branch, using the gh command")
+        .build();
+    pull_request_row.set_title_lines(1);
+    pull_request_row.set_subtitle_lines(2);
+    let pull_request_switch = gtk::Switch::new();
+    pull_request_switch.set_active(input.config.borrow().appearance.show_pull_requests);
+    pull_request_switch.set_valign(gtk::Align::Center);
+    pull_request_row.add_suffix(&pull_request_switch);
+    pull_request_row.set_activatable_widget(Some(&pull_request_switch));
+    // It is part of the line that the switch above shows.
+    workspace_status_switch
+        .bind_property("active", &pull_request_row, "sensitive")
+        .sync_create()
+        .build();
+    group.add(&pull_request_row);
+
     let keep_workspace_open_row = adw::ActionRow::builder()
         .title("Keep workspace open")
         .subtitle("Keep the workspace available after its final terminal exits")
@@ -863,6 +881,27 @@ fn build_general_page(input: &SettingsEditorInput) -> gtk::Widget {
             })
             .appearance
             .show_workspace_path;
+            if switch.is_active() != effective {
+                syncing.set(true);
+                switch.set_active(effective);
+                syncing.set(false);
+            }
+        });
+    }
+    {
+        let config = input.config.clone();
+        let on_changed = input.on_config_changed.clone();
+        let syncing = Rc::new(Cell::new(false));
+        pull_request_switch.connect_active_notify(move |switch| {
+            if syncing.get() {
+                return;
+            }
+            let show_pull_requests = switch.is_active();
+            let effective = apply_config_change(&config, &*on_changed, move |c| {
+                c.appearance.show_pull_requests = show_pull_requests;
+            })
+            .appearance
+            .show_pull_requests;
             if switch.is_active() != effective {
                 syncing.set(true);
                 switch.set_active(effective);

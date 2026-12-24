@@ -11,6 +11,8 @@ A workspace is one project: a folder, a split layout, tabs, and a name.
 
 Under each workspace, the sidebar shows a git branch and the TCP ports that programs in its terminals listen on, refreshed every two seconds. The branch is that of the terminal you last used in the workspace, and none is shown while that is an SSH terminal. Point at the ports to see all of them. To hide the line, turn off **Settings > General > Show git branch and ports**.
 
+If the branch has a GitHub pull request, its number is shown next to it: green when open, blue when merged, red when closed. Click it to open the pull request. Limux asks GitHub for it every few minutes with the [`gh`](https://cli.github.com) command, so `gh` has to be installed and signed in. Turn off **Settings > General > Show pull requests** to stop this.
+
 Limux saves workspaces, layouts, and tabs, and restores them the next time it starts. When you switch back to a workspace, you return to the pane you last used there, with its active tab.
 
 ## Command palette

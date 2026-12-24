@@ -158,6 +158,7 @@ pub(crate) struct AppState {
     /// Shows panels above the window contents.
     panel_host: Rc<overlay_panel::PanelHost>,
     notification_log: notification_panel::NotificationLog,
+    pull_requests: Rc<RefCell<crate::pull_request::PullRequests>>,
     notification_button: notification_panel::NotificationButton,
     /// Contents of the notifications panel while it is open.
     notification_content: Option<notification_panel::PanelContent>,
@@ -1817,9 +1818,22 @@ const BASE_CSS: &str = r#"
     color: alpha(@window_fg_color, 0.45);
 }
 .limux-ws-branch,
+.limux-ws-pull-request,
 .limux-ws-ports {
     color: alpha(@window_fg_color, 0.45);
     font-size: 11px;
+}
+.limux-ws-pull-request.open {
+    color: @success_color;
+}
+.limux-ws-pull-request.merged {
+    color: @accent_color;
+}
+.limux-ws-pull-request.closed {
+    color: @error_color;
+}
+.limux-ws-pull-request:hover {
+    text-decoration: underline;
 }
 .limux-sidebar-list row:selected .limux-ws-branch,
 .limux-sidebar-list row:selected .limux-ws-ports {
@@ -2305,6 +2319,7 @@ pub fn build_window(app: &adw::Application) {
         suppress_sidebar_row_selected: false,
         panel_host,
         notification_log: notification_panel::NotificationLog::default(),
+        pull_requests: Rc::default(),
         notification_button,
         notification_content: None,
         desktop_notification_routes: HashMap::new(),
@@ -3500,7 +3515,7 @@ fn handle_config_change(
     if updated.appearance.show_workspace_path != previous.appearance.show_workspace_path {
         sync_workspace_path_visibility(state, updated.appearance.show_workspace_path);
     }
-    workspace_status::sync_visibility(state, updated.appearance.show_workspace_status);
+    workspace_status::sync_visibility(state, updated);
     if previous.interface.window_controls_side != updated.interface.window_controls_side
         || previous.interface.show_top_bar != updated.interface.show_top_bar
         || previous.interface.show_workspace_indicators

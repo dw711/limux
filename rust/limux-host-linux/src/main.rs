@@ -12,6 +12,7 @@ mod layout_state;
 mod link_uri;
 mod omarchy_theme;
 mod pane;
+mod pull_request;
 mod session_store;
 mod settings_editor;
 mod shortcut_config;

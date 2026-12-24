@@ -1,17 +1,20 @@
-//! Sidebar status line: git branch and listening ports of each workspace.
+//! Sidebar status line: git branch, pull request and listening ports of each
+//! workspace.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 
 use super::{State, Workspace};
+use crate::app_config::AppConfig;
 use crate::pane;
+use crate::pull_request::{self, PullRequest, PullRequestState};
 use crate::workspace_probe::{self, TabProcesses};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
@@ -24,6 +27,9 @@ const MIN_BRANCH_CHARS: i32 = 8;
 pub(super) struct StatusLine {
     container: gtk::Box,
     branch: gtk::Label,
+    pull_request: gtk::Label,
+    /// Where a click on the pull request goes.
+    pull_request_url: Rc<RefCell<String>>,
     ports: gtk::Label,
     /// Set while a branch lookup runs. A lookup stuck on a hung network mount
     /// then holds up only its own workspace, with a single worker thread.
@@ -40,6 +46,20 @@ impl StatusLine {
             .visible(false)
             .build();
         branch.add_css_class("limux-ws-branch");
+        let pull_request = gtk::Label::builder().visible(false).build();
+        pull_request.add_css_class("limux-ws-pull-request");
+        pull_request.set_cursor_from_name(Some("pointer"));
+        let pull_request_url = Rc::new(RefCell::new(String::new()));
+        let click = gtk::GestureClick::new();
+        click.connect_released({
+            let url = pull_request_url.clone();
+            move |gesture, _, _, _| {
+                // Keep the click from selecting the workspace as well.
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                pane::open_url_in_external_browser(&url.borrow());
+            }
+        });
+        pull_request.add_controller(click);
         let ports = gtk::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -54,6 +74,7 @@ impl StatusLine {
             .visible(false)
             .build();
         container.append(&branch);
+        container.append(&pull_request);
         container.append(&ports);
         if let Some(content) = row.child().and_downcast::<gtk::Box>() {
             content.append(&container);
@@ -61,6 +82,8 @@ impl StatusLine {
         Self {
             container,
             branch,
+            pull_request,
+            pull_request_url,
             ports,
             branch_lookup_running: Rc::new(Cell::new(false)),
         }
@@ -69,6 +92,27 @@ impl StatusLine {
     fn show_branch(&self, branch: Option<&str>) {
         set_label(&self.branch, branch.unwrap_or_default(), branch);
         self.sync_visible();
+    }
+
+    fn show_pull_request(&self, pull_request: Option<&PullRequest>) {
+        let Some(pull_request) = pull_request else {
+            set_label(&self.pull_request, "", None);
+            return;
+        };
+        let state = pull_request.state.as_str();
+        set_label(
+            &self.pull_request,
+            &format!("#{}", pull_request.number),
+            Some(&format!("{} ({state})", pull_request.title)),
+        );
+        for other in PullRequestState::ALL {
+            if other == pull_request.state {
+                self.pull_request.add_css_class(other.as_str());
+            } else {
+                self.pull_request.remove_css_class(other.as_str());
+            }
+        }
+        self.pull_request_url.replace(pull_request.url.clone());
     }
 
     #[cfg(test)]
@@ -167,7 +211,10 @@ fn refresh(state: &State, tabs: &HashMap<String, TabProcesses>) {
             .copied();
         match workspace_directory(workspace, current_pane, tabs) {
             Some(directory) => look_up_branch(state, workspace, directory),
-            None => workspace.status_line.show_branch(None),
+            None => {
+                workspace.status_line.show_branch(None);
+                workspace.status_line.show_pull_request(None);
+            }
         }
     }
 }
@@ -206,8 +253,9 @@ fn look_up_branch(state: &State, workspace: &Workspace, directory: PathBuf) {
     let state = Rc::downgrade(state);
     let workspace_id = workspace.id.clone();
     glib::MainContext::default().spawn_local(async move {
+        let looked_in = directory.clone();
         let branch =
-            gtk::gio::spawn_blocking(move || workspace_probe::git_branch(&directory)).await;
+            gtk::gio::spawn_blocking(move || workspace_probe::git_branch(&looked_in)).await;
         running.set(false);
         let (Some(state), Ok(branch)) = (state.upgrade(), branch) else {
             return;
@@ -222,17 +270,48 @@ fn look_up_branch(state: &State, workspace: &Workspace, directory: PathBuf) {
             .find(|workspace| workspace.id == workspace_id)
         {
             workspace.status_line.show_branch(branch.as_deref());
+            let show = app_state.config.borrow().appearance.show_pull_requests;
+            let pull_request = branch
+                .filter(|_| show)
+                .and_then(|branch| pull_request_of(&app_state.pull_requests, (directory, branch)));
+            workspace
+                .status_line
+                .show_pull_request(pull_request.as_ref());
         }
     });
 }
 
+/// What is known about the pull request of a branch. A lookup that this starts
+/// shows its result at a later refresh.
+fn pull_request_of(
+    pull_requests: &Rc<RefCell<pull_request::PullRequests>>,
+    branch: (PathBuf, String),
+) -> Option<PullRequest> {
+    let (known, look_up) = pull_requests.borrow_mut().get(&branch, Instant::now());
+    if look_up {
+        let pull_requests = pull_requests.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let result = pull_request::look_up(&branch.0).await;
+            pull_requests.borrow_mut().finish(&branch, result);
+        });
+    }
+    known
+}
+
 /// Hide the lines at once when they are turned off; the next refresh fills
 /// them again when they are turned on.
-pub(super) fn sync_visibility(state: &State, show_workspace_status: bool) {
-    if show_workspace_status {
-        return;
-    }
+pub(super) fn sync_visibility(state: &State, config: &AppConfig) {
+    let (show_status, show_pull_requests) = (
+        config.appearance.show_workspace_status,
+        config.appearance.show_pull_requests,
+    );
     for workspace in &state.borrow().workspaces {
+        if !show_status || !show_pull_requests {
+            workspace.status_line.show_pull_request(None);
+        }
+        if show_status {
+            continue;
+        }
         workspace.status_line.show_branch(None);
         workspace.status_line.show_ports(&BTreeSet::new());
     }
@@ -270,6 +349,21 @@ mod tests {
         assert!(height() > bare);
         assert_eq!(line.branch.label(), "main");
         assert_eq!(line.ports.label(), ":3000");
+
+        let mut pull_request = PullRequest {
+            number: 12,
+            title: "Add it".to_string(),
+            url: "https://github.com/a/b/pull/12".to_string(),
+            state: PullRequestState::Open,
+        };
+        line.show_pull_request(Some(&pull_request));
+        assert_eq!(line.pull_request.label(), "#12");
+        pull_request.state = PullRequestState::Merged;
+        line.show_pull_request(Some(&pull_request));
+        assert!(line.pull_request.has_css_class("merged"));
+        assert!(!line.pull_request.has_css_class("open"));
+        line.show_pull_request(None);
+        assert!(!line.pull_request.get_visible());
 
         line.show_branch(None);
         line.show_ports(&BTreeSet::new());

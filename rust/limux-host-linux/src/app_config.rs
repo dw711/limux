@@ -232,6 +232,8 @@ pub struct AppearanceConfig {
     pub show_workspace_path: bool,
     /// Git branch and listening ports in the sidebar.
     pub show_workspace_status: bool,
+    /// The branch's GitHub pull request in that line, looked up with `gh`.
+    pub show_pull_requests: bool,
     pub unread_color: UnreadColor,
 }
 
@@ -244,6 +246,7 @@ impl Default for AppearanceConfig {
             ui_scale: UiScale::default(),
             show_workspace_path: true,
             show_workspace_status: true,
+            show_pull_requests: true,
             unread_color: UnreadColor::default(),
         }
     }
@@ -566,6 +569,11 @@ fn parse_app_config_value(root: &Value) -> AppConfig {
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    let show_pull_requests = appearance
+        .and_then(|appearance| appearance.get("show_pull_requests"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     let unread_color = appearance
         .and_then(|appearance| appearance.get("unread_color"))
         .and_then(Value::as_str)
@@ -659,6 +667,7 @@ fn parse_app_config_value(root: &Value) -> AppConfig {
             ui_scale,
             show_workspace_path,
             show_workspace_status,
+            show_pull_requests,
             unread_color,
         },
         workspace: WorkspaceConfig {
@@ -782,6 +791,10 @@ fn config_to_map(config: &AppConfig) -> Map<String, Value> {
     appearance.insert(
         "show_workspace_status".to_string(),
         json!(config.appearance.show_workspace_status),
+    );
+    appearance.insert(
+        "show_pull_requests".to_string(),
+        json!(config.appearance.show_pull_requests),
     );
     if !config.appearance.ui_scale.is_default() {
         appearance.insert(
@@ -985,7 +998,8 @@ fn ensure_default_config_file(path: &Path) -> std::io::Result<()> {
             "color_scheme": "dark",
             "ghostty_color_scheme": "dark",
             "show_workspace_path": true,
-            "show_workspace_status": true
+            "show_workspace_status": true,
+            "show_pull_requests": true
         },
         "focus": {
             "hover_terminal_focus": false
@@ -1536,15 +1550,14 @@ mod tests {
         assert!(AppConfig::default().appearance.show_workspace_status);
 
         let mut config = AppConfig::default();
+        assert!(config.appearance.show_pull_requests);
         config.appearance.show_workspace_status = false;
+        config.appearance.show_pull_requests = false;
         save_over(&path, &config).expect("save workspace status visibility");
 
-        assert!(
-            !load_from_path(&path)
-                .config
-                .appearance
-                .show_workspace_status
-        );
+        let loaded = load_from_path(&path).config.appearance;
+        assert!(!loaded.show_workspace_status);
+        assert!(!loaded.show_pull_requests);
     }
 
     #[test]
