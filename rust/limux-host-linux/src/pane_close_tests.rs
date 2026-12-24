@@ -2034,3 +2034,67 @@ fn directional_focus_reaches_a_pane_without_a_terminal() {
     let window = state.borrow().window.clone();
     window.close();
 }
+
+// The panel lists what was missed, opens the terminal behind a notification
+// even in another workspace, and gives the focus back when it is dismissed.
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn notification_panel_opens_the_terminal_behind_a_notification() {
+    let wait = std::time::Duration::from_secs(10);
+    let (state, _temp) = held_tab_test_window("dev.limux.NotificationPanelTest");
+    let window = state.borrow().window.clone();
+    pump_until(wait, || window.is_active());
+    let (first_id, first_root) =
+        show_focused_workspace(&state, LayoutNodeState::Pane(PaneState::fallback(None)));
+    let first_tab = pane::active_tab_in_pane(&first_leaf_pane(&first_root)).unwrap();
+    let pane_id = pane::unread_tabs_in_pane(&first_leaf_pane(&first_root))
+        .unwrap()
+        .pane_id;
+    let (second_id, _) =
+        show_focused_workspace(&state, LayoutNodeState::Pane(PaneState::fallback(None)));
+    let active_id = || state.borrow().active_workspace().unwrap().id.clone();
+    assert_eq!(active_id(), second_id);
+
+    let target = DesktopNotificationTarget {
+        workspace_id: first_id.clone(),
+        pane_id: Some(pane_id),
+        tab_id: Some(first_tab),
+    };
+    mark_workspace_unread_with_message(&state, &first_id, "needs input", false, target);
+
+    let host = state.borrow().panel_host.clone();
+    let kind = overlay_panel::PanelKind::Notifications;
+    let focus_before = gtk::prelude::GtkWindowExt::focus(&window);
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    assert!(host.is_open(kind));
+    let list = state
+        .borrow()
+        .notification_content
+        .as_ref()
+        .and_then(|content| content.list.upgrade())
+        .unwrap();
+    assert!(list.row_at_index(0).is_some_and(|row| row.has_focus()));
+    assert!(list.row_at_index(1).is_none());
+
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    assert!(!host.is_open(kind));
+    assert_eq!(
+        gtk::prelude::GtkWindowExt::focus(&window),
+        focus_before,
+        "dismissing the panel gives the focus back"
+    );
+
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    let list = state
+        .borrow()
+        .notification_content
+        .as_ref()
+        .and_then(|content| content.list.upgrade())
+        .unwrap();
+    list.row_at_index(0).unwrap().emit_activate();
+    pump_until(wait, || active_id() == first_id);
+    assert_eq!(active_id(), first_id);
+    assert!(!host.is_open(kind));
+    pump_until(wait, || !pane::workspace_has_unread_tabs(&first_id));
+    assert!(!pane::workspace_has_unread_tabs(&first_id));
+}

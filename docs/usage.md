@@ -15,6 +15,8 @@ Limux saves workspaces, layouts, and tabs, and restores them the next time it st
 
 A notification marks the tab, the workspace row, and the top bar. `Ctrl+Alt+U` goes to the next unread terminal and `Ctrl+Alt+Shift+U` to the previous one. They work across workspaces and collapsed groups.
 
+The bell at the bottom of the sidebar, or `Ctrl+Alt+Shift+I`, lists the notifications from terminals you were not looking at, newest first. Select one to go to its terminal. **Mark all read** clears every unread mark, and **Clear** also empties the list. The list holds up to 200 notifications and is not kept after a restart.
+
 Background tabs show a spinner for five seconds after they receive output, including animated titles from tools such as Codex and output in renamed tabs. Cursor blinking and scrolling alone do not count as output. Viewing a tab clears its activity. Leaving it does not start the spinner again until new output arrives. A notification dot replaces the spinner until you read the notification.
 
 In **Settings > General** you can turn off **Tab activity indicators** or set **Tab activity timeout** from 1 to 60 seconds.

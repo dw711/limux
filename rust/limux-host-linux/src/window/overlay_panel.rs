@@ -1,0 +1,152 @@
+//! A card shown over the window contents, such as the notifications panel.
+//!
+//! It is a child of the window rather than a popover or a second toplevel, so
+//! it does not depend on compositor grabs or on how a tiling window manager
+//! places dialogs. One panel is open at a time.
+
+use super::*;
+
+const CARD_WIDTH: i32 = 560;
+const CARD_TOP_MARGIN: i32 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PanelKind {
+    Notifications,
+}
+
+struct OpenPanel {
+    kind: PanelKind,
+    scrim: gtk::Box,
+    card: gtk::Box,
+    previous_focus: Option<glib::WeakRef<gtk::Widget>>,
+}
+
+/// The window contents plus room for a panel above them.
+pub(super) struct PanelHost {
+    overlay: gtk::Overlay,
+    open: RefCell<Option<OpenPanel>>,
+}
+
+impl PanelHost {
+    pub(super) fn new(contents: &impl IsA<gtk::Widget>) -> Rc<Self> {
+        let overlay = gtk::Overlay::new();
+        overlay.set_child(Some(contents));
+        Rc::new(Self {
+            overlay,
+            open: RefCell::new(None),
+        })
+    }
+
+    pub(super) fn widget(&self) -> &gtk::Overlay {
+        &self.overlay
+    }
+
+    pub(super) fn is_open(&self, kind: PanelKind) -> bool {
+        self.open
+            .borrow()
+            .as_ref()
+            .is_some_and(|panel| panel.kind == kind)
+    }
+
+    /// Show `content` in a card and move the keyboard focus to `focus`, or to
+    /// the card itself so that Escape works in a panel with nothing to focus.
+    pub(super) fn open(
+        self: &Rc<Self>,
+        kind: PanelKind,
+        content: &impl IsA<gtk::Widget>,
+        focus: Option<&gtk::Widget>,
+    ) {
+        self.close();
+
+        let previous_focus = self
+            .overlay
+            .root()
+            .and_then(|root| root.focus())
+            .map(|widget| widget.downgrade());
+
+        let scrim = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        scrim.add_css_class("limux-panel-scrim");
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        let host = Rc::downgrade(self);
+        click.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(host) = host.upgrade() {
+                host.close();
+            }
+        });
+        scrim.add_controller(click);
+
+        let card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Start)
+            .width_request(CARD_WIDTH)
+            .margin_top(CARD_TOP_MARGIN)
+            .margin_bottom(16)
+            .margin_start(16)
+            .margin_end(16)
+            .overflow(gtk::Overflow::Hidden)
+            .focusable(true)
+            .build();
+        card.add_css_class("limux-panel-card");
+        card.append(content);
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let host = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key != gtk::gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(host) = host.upgrade() {
+                host.close();
+            }
+            glib::Propagation::Stop
+        });
+        card.add_controller(keys);
+
+        self.overlay.add_overlay(&scrim);
+        self.overlay.add_overlay(&card);
+        // Keeps Tab, and terminals that take the focus back, out of the
+        // contents while the panel is open.
+        self.set_contents_focusable(false);
+        *self.open.borrow_mut() = Some(OpenPanel {
+            kind,
+            scrim,
+            card: card.clone(),
+            previous_focus,
+        });
+        if !focus.is_some_and(|widget| widget.grab_focus()) {
+            card.grab_focus();
+        }
+    }
+
+    /// Close the panel, if any, and give the focus back to where it was.
+    pub(super) fn close(&self) {
+        let Some(panel) = self.open.borrow_mut().take() else {
+            return;
+        };
+        self.set_contents_focusable(true);
+        let previous = panel
+            .previous_focus
+            .and_then(|widget| widget.upgrade())
+            .filter(|widget| widget.is_mapped());
+        if let Some(previous) = previous {
+            previous.grab_focus();
+        }
+        self.overlay.remove_overlay(&panel.card);
+        self.overlay.remove_overlay(&panel.scrim);
+    }
+
+    fn set_contents_focusable(&self, focusable: bool) {
+        if let Some(contents) = self.overlay.child() {
+            contents.set_can_focus(focusable);
+        }
+    }
+}
+
+/// Close whichever panel is open before a command acts on the contents.
+pub(super) fn close_open_panel(state: &State) {
+    let host = state.borrow().panel_host.clone();
+    host.close();
+}

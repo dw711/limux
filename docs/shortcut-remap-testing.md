@@ -139,6 +139,7 @@ These are the current supported config keys and defaults:
 | `recent_workspace` | `<Ctrl><Alt>o` |
 | `next_unread_terminal` | `<Ctrl><Alt>u` |
 | `prev_unread_terminal` | `<Ctrl><Alt><Shift>u` |
+| `toggle_notifications` | `<Ctrl><Alt><Shift>i` |
 | `open_browser_in_split` | `<Ctrl><Shift>l` |
 | `browser_focus_location` | `<Ctrl>l` |
 | `browser_back` | `<Ctrl>bracketleft` |

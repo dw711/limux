@@ -49,6 +49,7 @@ pub enum ShortcutId {
     RecentWorkspace,
     NextUnreadTerminal,
     PrevUnreadTerminal,
+    ToggleNotifications,
     OpenBrowserInSplit,
     BrowserFocusLocation,
     BrowserBack,
@@ -104,6 +105,7 @@ pub enum ShortcutCommand {
     RecentWorkspace,
     NextUnreadTerminal,
     PrevUnreadTerminal,
+    ToggleNotifications,
     OpenBrowserInSplit,
     BrowserFocusLocation,
     BrowserBack,
@@ -407,7 +409,7 @@ struct ShortcutConfigFile {
     shortcuts: HashMap<String, serde_json::Value>,
 }
 
-const SHORTCUT_DEFINITIONS: [ShortcutDefinition; 52] = [
+const SHORTCUT_DEFINITIONS: [ShortcutDefinition; 53] = [
     ShortcutDefinition {
         id: ShortcutId::NewWorkspace,
         config_key: "new_workspace",
@@ -779,6 +781,17 @@ const SHORTCUT_DEFINITIONS: [ShortcutDefinition; 52] = [
         label: "Previous Unread Terminal",
         registers_gtk_accel: false,
         command: ShortcutCommand::PrevUnreadTerminal,
+        scope: ShortcutScope::Window,
+        editable_capture_policy: EditableCapturePolicy::BypassInEditable,
+    },
+    ShortcutDefinition {
+        id: ShortcutId::ToggleNotifications,
+        config_key: "toggle_notifications",
+        action_name: "win.toggle-notifications",
+        default_accel: "<Ctrl><Alt><Shift>i",
+        label: "Show Notifications",
+        registers_gtk_accel: false,
+        command: ShortcutCommand::ToggleNotifications,
         scope: ShortcutScope::Window,
         editable_capture_policy: EditableCapturePolicy::BypassInEditable,
     },
@@ -2174,7 +2187,7 @@ mod tests {
 
     #[test]
     fn definitions_cover_current_host_shortcuts() {
-        assert_eq!(definitions().len(), 52);
+        assert_eq!(definitions().len(), 53);
     }
 
     #[test]

@@ -15,6 +15,7 @@ Change shortcuts in **Settings > Keybindings**, or in `~/.config/limux/shortcuts
 | `Ctrl+Alt+O` | Most recent workspace, back to the pane you left |
 | `Ctrl+Alt+U` | Next unread terminal, across workspaces and collapsed groups |
 | `Ctrl+Alt+Shift+U` | Previous unread terminal |
+| `Ctrl+Alt+Shift+I` | Show or hide the notifications panel |
 | `Ctrl+Alt+M` | Toggle sidebar |
 | `Ctrl+Alt+Shift+M` | Toggle top bar |
 
