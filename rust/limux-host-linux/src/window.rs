@@ -8122,6 +8122,20 @@ fn handle_control_command(state: &State, command: ControlCommand) {
                     }
                     let _ = reply.send(Ok(payload));
                 }
+                crate::control_bridge::BrowserControlAction::Page(request) => {
+                    let surface_id = payload["surface_id"].as_str().unwrap_or("tab").to_string();
+                    browser_target.run_page_request(&surface_id, request, move |result| {
+                        let result = result.map(|result| {
+                            if let (Some(map), serde_json::Value::Object(result)) =
+                                (payload.as_object_mut(), result)
+                            {
+                                map.extend(result);
+                            }
+                            payload
+                        });
+                        let _ = reply.send(result);
+                    });
+                }
                 crate::control_bridge::BrowserControlAction::GetUrl => {
                     let current_url = browser_target
                         .current_uri()

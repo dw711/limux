@@ -74,6 +74,8 @@ limux read-screen --surface "<peer-surface-id>" --lines 40
 
 A named surface is found in any workspace. `--workspace` restricts the search to one workspace.
 
+Agents can also open, read and use web pages: see [Browser control](browser.md).
+
 ## Coordinator
 
 A coordinator sends agents off into different folders and collects their results. Each worker is an agent in a workspace of its own, in the sidebar group "Agent workers". The color of the workspace shows the worker's state.

@@ -20,6 +20,8 @@ use gtk4 as gtk;
 use webkit6::prelude::*;
 
 use crate::app_config::{AppConfig, LinkOpenDestination};
+use crate::browser_automation::PageRequest;
+use crate::control_bridge::BridgeError;
 use crate::keybind_editor;
 use crate::layout_state::{
     new_tab_id, PaneState, RestorableAgentState, TabContentState, TabState as SavedTabState,
@@ -4055,6 +4057,7 @@ struct LiveBrowserHandles {
     find_controller: webkit6::FindController,
     dom_editable: Rc<Cell<bool>>,
     load_state: BrowserLoadState,
+    automation: crate::browser_automation::PageAutomation,
 }
 
 #[cfg(feature = "webkit")]
@@ -4134,6 +4137,41 @@ impl BrowserShortcutTarget {
     pub fn is_page_editable(&self) -> bool {
         self.handles.is_page_editable()
     }
+
+    /// Read or drive the page. `done` gets the result once the page answers.
+    pub fn run_page_request(
+        &self,
+        surface_id: &str,
+        request: PageRequest,
+        done: impl FnOnce(Result<serde_json::Value, BridgeError>) + 'static,
+    ) {
+        #[cfg(feature = "webkit")]
+        {
+            let live = match &self.handles {
+                BrowserHandles::Ready(handles) => Some(handles.as_ref().clone()),
+                BrowserHandles::Pending(pending) => {
+                    match BrowserHandles::resolved_from_pending(pending) {
+                        Some(BrowserHandles::Ready(handles)) => Some(handles.as_ref().clone()),
+                        _ => None,
+                    }
+                }
+                BrowserHandles::Unavailable(_) => None,
+            };
+            if let Some(live) = live {
+                // A tab that was never shown has not opened its page yet.
+                if let Some(uri) = live.load_state.take_first_map_uri() {
+                    live.webview.load_uri(&uri);
+                }
+                live.automation
+                    .run(&live.webview, surface_id, request, done);
+                return;
+            }
+        }
+        let _ = (surface_id, request);
+        done(Err(BridgeError::internal(
+            "the browser is not available on this system; open the tab to see why",
+        )));
+    }
 }
 
 #[cfg(feature = "webkit")]
@@ -4150,6 +4188,7 @@ impl LiveBrowserHandles {
         self.load_state
             .record_explicit_navigation(url, current_uri.as_deref());
         self.url_entry.set_text(url);
+        self.automation.navigating();
         self.webview.load_uri(url);
     }
 
@@ -5077,6 +5116,7 @@ fn build_live_browser_widget(
         find_controller: find_controller.clone(),
         dom_editable,
         load_state: load_state.clone(),
+        automation: crate::browser_automation::PageAutomation::attach(&webview),
     }));
 
     {

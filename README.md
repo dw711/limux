@@ -39,7 +39,7 @@ On a Mac? Use [cmux](https://github.com/manaflow-ai/cmux), the app that inspired
 | **Workspaces** | One per project, with favorites, colors, groups, and drag-and-drop. Everything comes back after a restart. |
 | **Splits, tabs, and zoom** | Native panes with keyboard navigation. Drag tabs between panes and workspaces. |
 | **Ghostty terminals** | OpenGL rendering through embedded Ghostty. Limux reads your existing Ghostty configuration. |
-| **A browser next to your code** | WebKitGTK in a tab or a split, sandboxed by default, with the Web Inspector. |
+| **A browser next to your code** | WebKitGTK in a tab or a split, sandboxed by default, with the Web Inspector. Agents can read pages, click and type in them. |
 | **A command line for everything** | Open panes, type into them, and read their screens from any script with the `limux` command. |
 | **Coding agent support** | Hooks for Codex, Claude Code, Gemini CLI, Antigravity (`agy`), and OpenCode: notifications, and sessions that resume after a restart. |
 | **SSH workspaces** | Optional tmux-backed tabs that reconnect after a dropped link, with image paste to the remote host. |
@@ -144,6 +144,7 @@ Limux has no telemetry and no account. Its control API is a Unix socket on your 
 | [Install](docs/install.md) | Packages, dependencies, browser sandbox, uninstall |
 | [Using Limux](docs/usage.md) | Workspaces, autostart, notifications, exited terminals, image paste, window activation |
 | [Coding agents](docs/agents.md) | Hooks, notifications, agent teams, the coordinator, scripting panes |
+| [Browser control](docs/browser.md) | Commands that read and use web pages |
 | [Keyboard shortcuts](docs/keyboard-shortcuts.md) | Every default binding |
 | [SSH workspaces](docs/ssh.md) | Persistent sessions, reconnect, remote notifications |
 | [Flatpak](flatpak/README.md) | Local Flatpak build |

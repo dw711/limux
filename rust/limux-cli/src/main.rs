@@ -325,6 +325,20 @@ Common commands:
       targets use the caller's tab or the selected workspace's focused tab.
       Pass --title '' with rename to clear a custom name.
   browser [--surface <id|ref>|<surface>] <subcommand> ...
+      Open and go:  open <url> | goto <url> | back | forward | reload | get-url
+      Read:         snapshot [<element>] [--interactive]
+                    get <title|text|html|value|attr|count|box|styles> [<element>] [<name>]
+                    is <visible|enabled|checked> <element>
+                    find <role|text|label|placeholder|alt|title|testid> <value> [--name <text>] [--exact]
+                    screenshot [--out <file>] [--full-page]
+      Act:          click | dblclick | hover | focus | check | uncheck | scroll-into-view <element>
+                    fill <element> <text> | type <element> <text> | select <element> <option>
+                    press <key> [--selector <element>] | scroll [<element>] [--dx <n>] [--dy <n>]
+      Wait:         wait [<element>] [--text <text>|--url <part>|--function <script>|--load-state <state>]
+                    [--timeout-ms <n>]
+      Script:       eval <script> | addstyle <css> | storage <local|session> <get|set|clear> [<key>] [<value>]
+      An element is a CSS selector or a reference such as @e3 from snapshot or find.
+      See docs/browser.md.
   save-session
       Flush the running window's session.json with attached restorable agent sessions.
 
@@ -4021,7 +4035,7 @@ fn parse_browser_invocation(args: &[String], json_output: bool) -> Result<Browse
         match arg.as_str() {
             "--workspace" | "--surface" | "--id-format" | "--timeout-ms" | "--load-state"
             | "--out" | "--selector" | "--text" | "--attr" | "--property" | "--name"
-            | "--value" => {
+            | "--value" | "--function" | "--url" | "--dx" | "--dy" => {
                 if idx + 1 < browser_args.len() {
                     skip = true;
                 }
@@ -4057,6 +4071,95 @@ fn parse_browser_invocation(args: &[String], json_output: bool) -> Result<Browse
         subcommand: positional[pos_idx].clone(),
         rest: positional[(pos_idx + 1)..].to_vec(),
     })
+}
+
+fn browser_number(args: &[String], option: &str) -> Result<Option<Value>> {
+    parse_opt(args, option)
+        .map(|raw| {
+            raw.parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .ok_or_else(|| anyhow!("{option} requires a number"))
+        })
+        .transpose()
+}
+
+fn browser_wait_params(args: &[String], rest: &[String]) -> Result<Map<String, Value>> {
+    let mut params = Map::new();
+    for (option, name) in [
+        ("--selector", "selector"),
+        ("--text", "text_contains"),
+        ("--url", "url_contains"),
+        ("--function", "function"),
+        ("--load-state", "load_state"),
+    ] {
+        if let Some(value) = parse_opt(args, option) {
+            params.insert(name.to_string(), Value::String(value));
+        }
+    }
+    if let Some(selector) = rest.first() {
+        params.insert("selector".to_string(), Value::String(selector.clone()));
+    }
+    if let Some(timeout) = parse_opt(args, "--timeout-ms") {
+        let timeout: u64 = timeout
+            .parse()
+            .map_err(|_| anyhow!("--timeout-ms requires a whole number"))?;
+        params.insert("timeout_ms".to_string(), timeout.into());
+    }
+    Ok(params)
+}
+
+/// The parameters of actions that act on an element or on the keyboard.
+fn browser_action_params(
+    sub: &str,
+    args: &[String],
+    rest: &[String],
+) -> Result<Map<String, Value>> {
+    let mut params = Map::new();
+    let mut words = rest.iter().cloned();
+    let option = |name: &str| parse_opt(args, name);
+    let mut put = |name: &str, value: Option<String>| {
+        if let Some(value) = value {
+            params.insert(name.to_string(), Value::String(value));
+        }
+    };
+    match sub {
+        "press" | "keydown" | "keyup" => {
+            let key = words
+                .next()
+                .ok_or_else(|| anyhow!("browser {sub} requires a key"))?;
+            put("key", Some(key));
+            put("selector", option("--selector"));
+        }
+        "type" | "select" => {
+            let selector = option("--selector").or_else(|| words.next());
+            let name = if sub == "type" { "text" } else { "value" };
+            let value = option(&format!("--{name}"))
+                .or_else(|| words.next())
+                .ok_or_else(|| anyhow!("browser {sub} requires a selector and a {name}"))?;
+            put("selector", selector);
+            put(name, Some(value));
+        }
+        _ => put("selector", option("--selector").or_else(|| words.next())),
+    }
+    if sub == "scroll" {
+        for (option, name) in [("--dx", "dx"), ("--dy", "dy")] {
+            if let Some(number) = browser_number(args, option)? {
+                params.insert(name.to_string(), number);
+            }
+        }
+    }
+    Ok(params)
+}
+
+/// What a query found, as plain text.
+fn browser_value_text(payload: &Value, name: &str) -> String {
+    match payload.get(name).or_else(|| payload.get("value")) {
+        Some(Value::String(text)) => text.clone(),
+        Some(value) => value.to_string(),
+        None => "OK".to_string(),
+    }
 }
 
 async fn run_browser(
@@ -4156,15 +4259,7 @@ async fn run_browser(
             let sid = surface
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser wait requires a surface"))?;
-            let mut p = Map::new();
-            if let Some(selector) = parse_opt(&browser_args, "--selector") {
-                p.insert("selector".to_string(), Value::String(selector));
-            }
-            if let Some(timeout_ms) = parse_opt(&browser_args, "--timeout-ms") {
-                if let Ok(ms) = timeout_ms.parse::<u64>() {
-                    p.insert("timeout_ms".to_string(), Value::Number(ms.into()));
-                }
-            }
+            let p = browser_wait_params(&browser_args, &rest)?;
             let payload = browser_call(client, ws, Some(sid), "browser.wait", p).await?;
             if local_json {
                 CommandOutput::Json(payload)
@@ -4176,8 +4271,16 @@ async fn run_browser(
             let sid = surface
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser snapshot requires a surface"))?;
-            let payload =
-                browser_call(client, ws, Some(sid), "browser.snapshot", Map::new()).await?;
+            let mut p = Map::new();
+            if parse_flag(&browser_args, "--interactive") {
+                p.insert("interactive".to_string(), Value::Bool(true));
+            }
+            if let Some(selector) =
+                parse_opt(&browser_args, "--selector").or_else(|| rest.first().cloned())
+            {
+                p.insert("selector".to_string(), Value::String(selector));
+            }
+            let payload = browser_call(client, ws, Some(sid), "browser.snapshot", p).await?;
             if local_json {
                 CommandOutput::Json(payload)
             } else {
@@ -4188,8 +4291,13 @@ async fn run_browser(
                     let mut text = get_string(&payload, &["snapshot", "text"])
                         .unwrap_or_else(|| "OK".to_string());
                     if let Some(refs) = payload.get("refs").and_then(Value::as_object) {
-                        for key in refs.keys() {
-                            text.push_str(&format!("\nref={}", key));
+                        // The app names them in the text already.
+                        let unnamed: Vec<_> = refs
+                            .keys()
+                            .filter(|key| !text.contains(&format!("[ref={key}]")))
+                            .collect();
+                        for key in unnamed {
+                            text.push_str(&format!("\nref={key}"));
                         }
                     }
                     CommandOutput::Text(text)
@@ -4205,9 +4313,13 @@ async fn run_browser(
             let sid = surface
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser screenshot requires a surface"))?;
-            let mut payload =
-                browser_call(client, ws, Some(sid), "browser.screenshot", Map::new()).await?;
+            let mut p = Map::new();
+            if parse_flag(&browser_args, "--full-page") {
+                p.insert("full_page".to_string(), Value::Bool(true));
+            }
+            let mut payload = browser_call(client, ws, Some(sid), "browser.screenshot", p).await?;
             let out = parse_opt(&browser_args, "--out");
+            let saved = get_string(&payload, &["path"]).map(PathBuf::from);
             let mut path = match get_string(&payload, &["path"]) {
                 Some(path) => path,
                 None => limux_control::socket_path::ensure_private_runtime_dir()
@@ -4220,6 +4332,12 @@ async fn run_browser(
                 path = out_path;
             }
             ensure_placeholder_screenshot_file(Path::new(&path))?;
+            if let Some(saved) = saved.filter(|saved| saved.is_file()) {
+                if saved != Path::new(&path) {
+                    fs::copy(&saved, &path)
+                        .with_context(|| format!("failed to write screenshot {path}"))?;
+                }
+            }
             let url = format!("file://{}", path);
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("path".to_string(), Value::String(path.clone()));
@@ -4245,6 +4363,9 @@ async fn run_browser(
             match locator.as_str() {
                 "role" => {
                     params.insert("role".to_string(), Value::String(value));
+                    if let Some(name) = parse_opt(&browser_args, "--name") {
+                        params.insert("name".to_string(), Value::String(name));
+                    }
                 }
                 "nth" => {
                     params.insert(
@@ -4260,6 +4381,9 @@ async fn run_browser(
                 _ => {
                     params.insert(locator.clone(), Value::String(value));
                 }
+            }
+            if parse_flag(&browser_args, "--exact") {
+                params.insert("exact".to_string(), Value::Bool(true));
             }
             let payload = browser_call(client, ws, Some(sid), &method, params).await?;
             if local_json {
@@ -4363,19 +4487,18 @@ async fn run_browser(
             if let Some(selector) = selector {
                 p.insert("selector".to_string(), Value::String(selector));
             }
-            if let Some(attr) = parse_opt(&browser_args, "--attr") {
+            let named = |option: &str| parse_opt(&browser_args, option).or(rest.get(2).cloned());
+            if let Some(attr) = named("--attr").filter(|_| get_verb == "attr") {
                 p.insert("name".to_string(), Value::String(attr));
             }
-            if let Some(property) = parse_opt(&browser_args, "--property") {
+            if let Some(property) = named("--property").filter(|_| get_verb == "styles") {
                 p.insert("property".to_string(), Value::String(property));
             }
             let payload = browser_call(client, ws, Some(sid), &method, p).await?;
             if local_json {
                 CommandOutput::Json(payload)
             } else {
-                let text = get_string(&payload, &["url", "title", "text", "value", "html"])
-                    .unwrap_or_else(|| "OK".to_string());
-                CommandOutput::Text(text)
+                CommandOutput::Text(browser_value_text(&payload, &get_verb))
             }
         }
         "cookies" => {
@@ -4534,13 +4657,44 @@ async fn run_browser(
         "viewport" => {
             bail!("not_supported: browser viewport is not supported in linux mock");
         }
+        "eval" => {
+            let sid = surface
+                .as_deref()
+                .ok_or_else(|| anyhow!("browser eval requires a surface"))?;
+            let script = rest.join(" ");
+            let mut p = Map::new();
+            p.insert("script".to_string(), Value::String(script));
+            let payload = browser_call(client, ws, Some(sid), "browser.eval", p).await?;
+            if local_json {
+                CommandOutput::Json(payload)
+            } else {
+                CommandOutput::Text(browser_value_text(&payload, "value"))
+            }
+        }
+        "is" => {
+            let sid = surface
+                .as_deref()
+                .ok_or_else(|| anyhow!("browser is requires a surface"))?;
+            let [state, selector] = rest.as_slice() else {
+                bail!("browser is requires <visible|enabled|checked> <selector>");
+            };
+            let mut p = Map::new();
+            p.insert("selector".to_string(), Value::String(selector.clone()));
+            let method = format!("browser.is.{state}");
+            let payload = browser_call(client, ws, Some(sid), &method, p).await?;
+            if local_json {
+                CommandOutput::Json(payload)
+            } else {
+                CommandOutput::Text(browser_value_text(&payload, "value"))
+            }
+        }
         _ => {
-            // Generic passthrough to browser.<sub>
             let sid = surface
                 .as_deref()
                 .ok_or_else(|| anyhow!("browser {} requires a surface", sub))?;
             let method = format!("browser.{}", sub.replace('-', "_"));
-            let payload = browser_call(client, ws, Some(sid), &method, Map::new()).await?;
+            let p = browser_action_params(&sub, &browser_args, &rest)?;
+            let payload = browser_call(client, ws, Some(sid), &method, p).await?;
             CommandOutput::Json(payload)
         }
     };
@@ -7465,6 +7619,49 @@ mod new_pane_tests {
         assert_eq!(click.surface.as_deref(), Some("surface:3"));
         assert_eq!(click.subcommand, "click");
         assert!(click.rest.is_empty());
+    }
+
+    #[test]
+    fn browser_arguments_become_request_parameters() {
+        for (line, expected) in [
+            ("click @e3", json!({"selector": "@e3"})),
+            (
+                "type #name hello",
+                json!({"selector": "#name", "text": "hello"}),
+            ),
+            (
+                "type --selector #name hello",
+                json!({"selector": "#name", "text": "hello"}),
+            ),
+            (
+                "select #size --value L",
+                json!({"selector": "#size", "value": "L"}),
+            ),
+            (
+                "press Enter --selector #name",
+                json!({"key": "Enter", "selector": "#name"}),
+            ),
+            ("scroll --dy -300", json!({"dy": -300.0})),
+        ] {
+            let words: Vec<&str> = line.split(' ').collect();
+            let parsed = parse_browser_invocation(&args(&words), false).expect(line);
+            let params =
+                browser_action_params(&parsed.subcommand, &parsed.browser_args, &parsed.rest)
+                    .expect(line);
+            assert_eq!(Value::Object(params), expected, "{line}");
+        }
+        for (sub, rest) in [("press", vec![]), ("type", args(&["#name"]))] {
+            assert!(browser_action_params(sub, &[], &rest).is_err(), "{sub}");
+        }
+        assert!(browser_action_params("scroll", &args(&["--dy", "far"]), &[]).is_err());
+
+        let wait = args(&["wait", "--url", "/done", "--timeout-ms", "500"]);
+        let parsed = parse_browser_invocation(&wait, false).unwrap();
+        assert_eq!(
+            Value::Object(browser_wait_params(&parsed.browser_args, &parsed.rest).unwrap()),
+            json!({"url_contains": "/done", "timeout_ms": 500})
+        );
+        assert!(browser_wait_params(&args(&["--timeout-ms", "soon"]), &[]).is_err());
     }
 
     #[test]

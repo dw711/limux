@@ -1,0 +1,968 @@
+//! Runs `browser.*` control requests that read or drive a page.
+//!
+//! The work inside the page is done by `browser_automation/page.js`, which runs
+//! in its own script world. This module checks the request, waits for a page
+//! that is still being loaded, and turns the outcome into a reply.
+
+use std::time::Duration;
+
+use serde_json::{json, Map, Value};
+
+use crate::control_bridge::BridgeError;
+
+/// How long an operation waits for a page that is on its way.
+const SETTLE_LIMIT: Duration = Duration::from_secs(10);
+const DEFAULT_WAIT: Duration = Duration::from_secs(10);
+/// Below the socket's idle limit, so that the caller always gets an answer.
+const MAX_WAIT: Duration = Duration::from_secs(240);
+/// Added to the time the work itself may take before the caller gives up.
+const REPLY_MARGIN: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PageRequest {
+    /// An operation in `page.js`, with checked parameters.
+    Operation {
+        name: String,
+        params: Value,
+    },
+    /// Runs the caller's script in the page itself.
+    Evaluate {
+        script: String,
+    },
+    Wait {
+        condition: WaitCondition,
+        timeout: Duration,
+    },
+    Screenshot {
+        full_page: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WaitCondition {
+    /// Checked by `page.js`: a selector, text, address or load state.
+    Page(Value),
+    /// A script that is true once the page is ready.
+    Script(String),
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Text,
+    /// Text that can be empty, such as the new value of a field.
+    AnyText,
+    Number,
+    Index,
+    Flag,
+}
+
+/// A parameter: its name in `page.js`, other accepted names, its kind, and
+/// whether it is required.
+type Param = (&'static str, &'static [&'static str], Kind, bool);
+
+const SELECTOR: Param = ("selector", &[], Kind::Text, true);
+const OPTIONAL_SELECTOR: Param = ("selector", &[], Kind::Text, false);
+const EXACT: Param = ("exact", &[], Kind::Flag, false);
+const KEY: Param = ("key", &[], Kind::AnyText, true);
+const STORAGE_TYPE: Param = ("type", &[], Kind::Text, false);
+
+fn operation_params(name: &str) -> Option<&'static [Param]> {
+    Some(match name {
+        "click" | "dblclick" | "hover" | "focus" | "check" | "uncheck" | "scroll_into_view"
+        | "highlight" | "get.text" | "get.value" | "get.count" | "get.box" | "is.visible"
+        | "is.enabled" | "is.checked" | "find.first" | "find.last" => &[SELECTOR],
+        "snapshot" => &[OPTIONAL_SELECTOR, ("interactive", &[], Kind::Flag, false)],
+        "fill" => &[SELECTOR, ("text", &["value"], Kind::AnyText, true)],
+        "type" => &[OPTIONAL_SELECTOR, ("text", &[], Kind::AnyText, true)],
+        "press" => &[OPTIONAL_SELECTOR, KEY],
+        "keydown" | "keyup" => &[KEY],
+        "select" => &[SELECTOR, ("value", &[], Kind::AnyText, true)],
+        "scroll" => &[
+            OPTIONAL_SELECTOR,
+            ("dx", &[], Kind::Number, false),
+            ("dy", &[], Kind::Number, false),
+        ],
+        "addstyle" => &[("css", &["style"], Kind::Text, true)],
+        "get.title" => &[],
+        "get.html" => &[OPTIONAL_SELECTOR],
+        "get.attr" => &[SELECTOR, ("name", &["attr"], Kind::Text, true)],
+        "get.styles" => &[SELECTOR, ("property", &["name"], Kind::Text, false)],
+        "find.role" => &[
+            ("role", &[], Kind::Text, true),
+            ("name", &[], Kind::Text, false),
+            EXACT,
+        ],
+        "find.text" => &[("text", &[], Kind::Text, true), EXACT],
+        "find.label" => &[("label", &[], Kind::Text, true), EXACT],
+        "find.placeholder" => &[("placeholder", &[], Kind::Text, true), EXACT],
+        "find.alt" => &[("alt", &[], Kind::Text, true), EXACT],
+        "find.title" => &[("title", &[], Kind::Text, true), EXACT],
+        "find.testid" => &[("testid", &[], Kind::Text, true)],
+        "find.nth" => &[SELECTOR, ("index", &[], Kind::Index, true)],
+        "storage.get" => &[STORAGE_TYPE, ("key", &[], Kind::Text, true)],
+        "storage.set" => &[
+            STORAGE_TYPE,
+            ("key", &[], Kind::Text, true),
+            ("value", &[], Kind::AnyText, true),
+        ],
+        "storage.clear" => &[STORAGE_TYPE, ("key", &[], Kind::Text, false)],
+        _ => return None,
+    })
+}
+
+impl PageRequest {
+    /// The request behind a `browser.*` method. `None` for a method that this
+    /// module does not handle.
+    pub fn parse(method: &str, params: &Map<String, Value>) -> Option<Result<Self, BridgeError>> {
+        let name = method.strip_prefix("browser.")?;
+        Some(match name {
+            "eval" | "addscript" => required_text(params, "script")
+                .map(|script| Self::Evaluate { script })
+                .map_err(|message| invalid(method, &message)),
+            "wait" => parse_wait(params).map_err(|message| invalid(method, &message)),
+            "screenshot" => read_param(params, &("full_page", &[], Kind::Flag, false))
+                .map(|full_page| Self::Screenshot {
+                    full_page: full_page == Some(Value::Bool(true)),
+                })
+                .map_err(|message| invalid(method, &message)),
+            _ => read_params(params, operation_params(name)?)
+                .map(|params| Self::Operation {
+                    name: name.to_string(),
+                    params,
+                })
+                .map_err(|message| invalid(method, &message)),
+        })
+    }
+
+    /// How long the caller should wait for the reply.
+    pub fn reply_deadline(&self) -> Duration {
+        let work = match self {
+            Self::Wait { timeout, .. } => *timeout,
+            _ => SETTLE_LIMIT,
+        };
+        work + REPLY_MARGIN
+    }
+}
+
+fn invalid(method: &str, message: &str) -> BridgeError {
+    BridgeError::invalid_params(format!("{method}: {message}"))
+}
+
+fn required_text(params: &Map<String, Value>, name: &'static str) -> Result<String, String> {
+    match read_param(params, &(name, &[], Kind::Text, true))? {
+        Some(Value::String(text)) => Ok(text),
+        _ => Err(format!("{name} is required")),
+    }
+}
+
+fn read_params(params: &Map<String, Value>, wanted: &[Param]) -> Result<Value, String> {
+    let mut checked = Map::new();
+    for param in wanted {
+        if let Some(value) = read_param(params, param)? {
+            checked.insert(param.0.to_string(), value);
+        }
+    }
+    Ok(Value::Object(checked))
+}
+
+fn read_param(params: &Map<String, Value>, param: &Param) -> Result<Option<Value>, String> {
+    let (name, aliases, kind, required) = param;
+    let value = std::iter::once(name)
+        .chain(aliases.iter())
+        .find_map(|key| params.get(*key))
+        .filter(|value| !value.is_null());
+    let Some(value) = value else {
+        return if *required {
+            Err(format!("{name} is required"))
+        } else {
+            Ok(None)
+        };
+    };
+    let (fits, expected) = match kind {
+        Kind::Text => (
+            value.as_str().is_some_and(|text| !text.trim().is_empty()),
+            "a non-empty string",
+        ),
+        Kind::AnyText => (value.is_string(), "a string"),
+        Kind::Number => (value.is_number(), "a number"),
+        Kind::Index => (value.is_u64(), "a whole number from 0"),
+        Kind::Flag => (value.is_boolean(), "true or false"),
+    };
+    if fits {
+        Ok(Some(value.clone()))
+    } else {
+        Err(format!("{name} must be {expected}"))
+    }
+}
+
+fn parse_wait(params: &Map<String, Value>) -> Result<PageRequest, String> {
+    let timeout = match read_param(params, &("timeout_ms", &[], Kind::Index, false))? {
+        Some(value) => Duration::from_millis(value.as_u64().unwrap_or_default()),
+        None => DEFAULT_WAIT,
+    };
+    if timeout > MAX_WAIT {
+        return Err(format!(
+            "timeout_ms can be at most {}",
+            MAX_WAIT.as_millis()
+        ));
+    }
+    let conditions = read_params(
+        params,
+        &[
+            OPTIONAL_SELECTOR,
+            ("text_contains", &[], Kind::Text, false),
+            ("url_contains", &[], Kind::Text, false),
+            ("function", &[], Kind::Text, false),
+            ("load_state", &[], Kind::Text, false),
+        ],
+    )?;
+    let given = conditions.as_object().map_or(0, Map::len);
+    if given > 1 {
+        return Err("give one condition at a time".to_string());
+    }
+    let load_state = conditions.get("load_state").and_then(Value::as_str);
+    if load_state.is_some_and(|state| !["interactive", "complete"].contains(&state)) {
+        return Err("load_state must be interactive or complete".to_string());
+    }
+    let condition = match conditions.get("function").and_then(Value::as_str) {
+        Some(script) => WaitCondition::Script(script.to_string()),
+        None => WaitCondition::Page(conditions),
+    };
+    Ok(PageRequest::Wait { condition, timeout })
+}
+
+#[cfg(not(feature = "webkit"))]
+#[derive(Clone, Default)]
+pub struct PageAutomation;
+
+#[cfg(feature = "webkit")]
+pub use live::PageAutomation;
+
+#[cfg(feature = "webkit")]
+mod live {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    use gtk::prelude::*;
+    use gtk4 as gtk;
+    use gtk4::glib;
+    use webkit6::prelude::WebViewExt;
+
+    use super::*;
+
+    const PAGE_SCRIPT: &str = include_str!("browser_automation/page.js");
+    const SCRIPT_WORLD: &str = "limux-automation";
+
+    const POLL_INTERVAL: Duration = Duration::from_millis(50);
+    /// How often a request looks for a dialog that holds the page up.
+    const DIALOG_INTERVAL: Duration = Duration::from_millis(50);
+    /// Time for a dialog that was open already to be found answered.
+    const DIALOG_GRACE: Duration = Duration::from_secs(1);
+
+    /// What automation remembers about one browser tab.
+    #[derive(Clone)]
+    pub struct PageAutomation {
+        /// The number of the next element reference. It goes on across pages,
+        /// so a reference never names an element of a later page.
+        next_ref: Rc<Cell<u64>>,
+        /// A dialog the page waits on, until a script runs again.
+        dialog: Rc<RefCell<Option<String>>>,
+        /// Why the page that was asked for is not there.
+        load_error: Rc<RefCell<Option<String>>>,
+        /// The address whose error page WebKit is about to show. It counts as
+        /// one more load of that address.
+        error_page: Rc<RefCell<Option<String>>>,
+    }
+
+    impl PageAutomation {
+        pub fn attach(webview: &webkit6::WebView) -> Self {
+            // Keeps the script world, and with it the element references, for
+            // as long as the page. WebKit drops a world that has nothing
+            // registered in it.
+            if let Some(content) = webview.user_content_manager() {
+                content.add_script(&webkit6::UserScript::for_world(
+                    "",
+                    webkit6::UserContentInjectedFrames::TopFrame,
+                    webkit6::UserScriptInjectionTime::Start,
+                    SCRIPT_WORLD,
+                    &[],
+                    &[],
+                ));
+            }
+
+            let dialog = Rc::new(RefCell::new(None));
+            webview.connect_script_dialog({
+                let dialog = dialog.clone();
+                move |_, shown| {
+                    let message = shown.message().unwrap_or_default();
+                    dialog.replace(Some(message.to_string()));
+                    false
+                }
+            });
+
+            let load_error = Rc::new(RefCell::new(None));
+            let error_page = Rc::new(RefCell::new(None));
+            webview.connect_load_failed({
+                let load_error = load_error.clone();
+                let error_page = error_page.clone();
+                move |_, _, uri, error| {
+                    let replaced = error.matches(webkit6::NetworkError::Cancelled)
+                        || error.matches(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange);
+                    if !replaced {
+                        let reason = error.message();
+                        load_error.replace(Some(format!("could not load {uri}: {reason}")));
+                        error_page.replace(Some(uri.to_string()));
+                    }
+                    false
+                }
+            });
+            webview.connect_load_changed({
+                let dialog = dialog.clone();
+                let load_error = load_error.clone();
+                let error_page = error_page.clone();
+                move |webview, event| {
+                    let expected = match event {
+                        webkit6::LoadEvent::Started => error_page.borrow().clone(),
+                        webkit6::LoadEvent::Committed => error_page.take(),
+                        _ => return,
+                    };
+                    let uri = WebViewExt::uri(webview);
+                    if expected.is_none() || expected.as_deref() != uri.as_deref() {
+                        dialog.take();
+                        load_error.take();
+                    }
+                }
+            });
+
+            Self {
+                next_ref: Rc::new(Cell::new(1)),
+                dialog,
+                load_error,
+                error_page,
+            }
+        }
+
+        /// The caller is about to load another page.
+        pub fn navigating(&self) {
+            self.load_error.take();
+            self.error_page.take();
+        }
+    }
+
+    enum Outcome {
+        Done(Value),
+        /// The page a navigation asked for is not there yet.
+        Loading,
+    }
+
+    impl PageAutomation {
+        /// Run `request` and hand its result to `done`.
+        pub fn run(
+            &self,
+            webview: &webkit6::WebView,
+            screenshot_name: &str,
+            request: PageRequest,
+            done: impl FnOnce(Result<Value, BridgeError>) + 'static,
+        ) {
+            let done = Rc::new(Cell::new(Some(done)));
+            let context = glib::MainContext::default();
+            context.spawn_local({
+                let this = self.clone();
+                let done = done.clone();
+                // A long wait must not keep the page of a closed tab running.
+                let webview = webview.downgrade();
+                let screenshot_name = screenshot_name.to_string();
+                async move {
+                    let result = this.perform(&webview, &screenshot_name, request).await;
+                    if let Some(done) = done.take() {
+                        done(result);
+                    }
+                }
+            });
+
+            // No script runs while the page shows a dialog, so the request
+            // would not be answered before someone closes it.
+            let dialog = self.dialog.clone();
+            let grace = if dialog.borrow().is_some() {
+                DIALOG_GRACE
+            } else {
+                DIALOG_INTERVAL
+            };
+            context.spawn_local(async move {
+                glib::timeout_future(grace).await;
+                while let Some(waiting) = done.take() {
+                    let shown = dialog.borrow().clone();
+                    if let Some(message) = shown {
+                        waiting(Err(BridgeError::conflict(format!(
+                            "the page shows a dialog that has to be answered in the Limux \
+                             window first: {message}"
+                        ))));
+                        return;
+                    }
+                    done.set(Some(waiting));
+                    glib::timeout_future(DIALOG_INTERVAL).await;
+                }
+            });
+        }
+
+        fn check_loaded(&self) -> Result<(), BridgeError> {
+            match self.load_error.borrow().as_ref() {
+                Some(message) => Err(BridgeError::internal(message.clone())),
+                None => Ok(()),
+            }
+        }
+
+        async fn perform(
+            &self,
+            webview: &glib::WeakRef<webkit6::WebView>,
+            screenshot_name: &str,
+            request: PageRequest,
+        ) -> Result<Value, BridgeError> {
+            match request {
+                PageRequest::Operation { name, params } => {
+                    self.settled(webview, &name, &params).await
+                }
+                PageRequest::Evaluate { script } => {
+                    self.settle(webview).await?;
+                    let value = evaluate(&open(webview)?, &script).await?;
+                    Ok(json!({ "ok": true, "value": value }))
+                }
+                PageRequest::Wait { condition, timeout } => {
+                    self.wait(webview, &condition, timeout).await
+                }
+                PageRequest::Screenshot { full_page } => {
+                    self.settle(webview).await?;
+                    screenshot(&open(webview)?, screenshot_name, full_page).await
+                }
+            }
+        }
+
+        async fn settle(
+            &self,
+            webview: &glib::WeakRef<webkit6::WebView>,
+        ) -> Result<(), BridgeError> {
+            self.settled(webview, "get.title", &json!({})).await?;
+            Ok(())
+        }
+
+        /// Run an operation once the page that was asked for has arrived.
+        async fn settled(
+            &self,
+            webview: &glib::WeakRef<webkit6::WebView>,
+            name: &str,
+            params: &Value,
+        ) -> Result<Value, BridgeError> {
+            let deadline = Instant::now() + SETTLE_LIMIT;
+            loop {
+                self.check_loaded()?;
+                let last_try = Instant::now() >= deadline;
+                match self.call(&open(webview)?, name, params, !last_try).await? {
+                    Outcome::Done(value) => return Ok(value),
+                    Outcome::Loading if last_try => {
+                        return Err(BridgeError::timeout("the page is still loading"));
+                    }
+                    Outcome::Loading => glib::timeout_future(POLL_INTERVAL).await,
+                }
+            }
+        }
+
+        async fn wait(
+            &self,
+            webview: &glib::WeakRef<webkit6::WebView>,
+            condition: &WaitCondition,
+            timeout: Duration,
+        ) -> Result<Value, BridgeError> {
+            let started = Instant::now();
+            loop {
+                self.check_loaded()?;
+                let page = open(webview)?;
+                let met = match condition {
+                    WaitCondition::Page(params) => {
+                        match self.call(&page, "wait", params, false).await? {
+                            Outcome::Done(value) => value["ready"] == true,
+                            Outcome::Loading => false,
+                        }
+                    }
+                    WaitCondition::Script(script) => {
+                        let arrived = self.call(&page, "get.title", &json!({}), true).await?;
+                        // Until its page is complete, a script can fail on
+                        // what is not there yet.
+                        matches!(arrived, Outcome::Done(_))
+                            && evaluate(&page, script)
+                                .await
+                                .is_ok_and(|value| truthy(&value))
+                    }
+                };
+                drop(page);
+                if met {
+                    let waited = started.elapsed().as_millis() as u64;
+                    return Ok(json!({ "ok": true, "waited_ms": waited }));
+                }
+                if started.elapsed() >= timeout {
+                    return Err(BridgeError::timeout(format!(
+                        "the page was not ready after {} ms",
+                        timeout.as_millis()
+                    )));
+                }
+                glib::timeout_future(POLL_INTERVAL).await;
+            }
+        }
+
+        /// Run one operation of `page.js`. With `parsed`, a document that is
+        /// still being read counts as loading.
+        async fn call(
+            &self,
+            webview: &webkit6::WebView,
+            name: &str,
+            params: &Value,
+            parsed: bool,
+        ) -> Result<Outcome, BridgeError> {
+            let expected = webview
+                .is_loading()
+                .then(|| WebViewExt::uri(webview))
+                .flatten();
+            let request = json!({
+                "op": name,
+                "params": params,
+                "next_ref": self.next_ref.get(),
+                "expected_url": expected.as_deref(),
+                "parsed": parsed,
+            });
+            let arguments = glib::VariantDict::new(None);
+            arguments.insert("request", request.to_string());
+            let reply = webview
+                .call_async_javascript_function_future(
+                    PAGE_SCRIPT,
+                    Some(&arguments.end()),
+                    Some(SCRIPT_WORLD),
+                    None,
+                )
+                .await;
+            let reply = match reply {
+                Ok(reply) => reply.to_str(),
+                // The page was replaced while the script ran.
+                Err(_) if webview.is_loading() => return Ok(Outcome::Loading),
+                Err(error) => return Err(script_error(&error)),
+            };
+            self.dialog.take();
+            let mut reply: Value = serde_json::from_str(&reply)
+                .map_err(|error| BridgeError::internal(format!("unreadable reply: {error}")))?;
+            if let Some(next_ref) = reply["next_ref"].as_u64() {
+                self.next_ref.set(next_ref.max(self.next_ref.get()));
+            }
+            if reply["loading"] == true {
+                return Ok(Outcome::Loading);
+            }
+            if let Some(message) = reply["error"]["message"].as_str() {
+                return Err(match reply["error"]["kind"].as_str() {
+                    Some("not_found") => BridgeError::not_found(message),
+                    Some("invalid") => BridgeError::invalid_params(message),
+                    _ => BridgeError::internal(message),
+                });
+            }
+            Ok(Outcome::Done(reply["result"].take()))
+        }
+    }
+
+    fn open(webview: &glib::WeakRef<webkit6::WebView>) -> Result<webkit6::WebView, BridgeError> {
+        webview
+            .upgrade()
+            .ok_or_else(|| BridgeError::not_found("the browser tab was closed"))
+    }
+
+    fn truthy(value: &Value) -> bool {
+        match value {
+            Value::Null => false,
+            Value::Bool(value) => *value,
+            Value::Number(number) => number.as_f64() != Some(0.0),
+            Value::String(text) => !text.is_empty(),
+            Value::Array(_) | Value::Object(_) => true,
+        }
+    }
+
+    /// Run a script in the page's own world. A promise is awaited when the
+    /// script is a single expression.
+    async fn evaluate(webview: &webkit6::WebView, script: &str) -> Result<Value, BridgeError> {
+        let expression = script.trim().trim_end_matches(';');
+        let value = if is_expression(expression) {
+            let body = format!("return ({expression}\n);");
+            webview
+                .call_async_javascript_function_future(&body, None, None, None)
+                .await
+        } else {
+            webview.evaluate_javascript_future(script, None, None).await
+        };
+        let value = value.map_err(|error| script_error(&error))?;
+        Ok(value
+            .to_json(0)
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or(Value::Null))
+    }
+
+    /// Parse only, in a context of our own that has no page.
+    fn is_expression(script: &str) -> bool {
+        use webkit6::javascriptcore::{Context, Value as ScriptValue};
+
+        let context = Context::new();
+        context.set_value("source", &ScriptValue::new_string(&context, Some(script)));
+        context
+            .evaluate(
+                "(() => { try { \
+                   new (Object.getPrototypeOf(async () => {}).constructor)(\
+                     'return (' + source + '\\n);'); \
+                   return true; \
+                 } catch { return false; } })()",
+            )
+            .is_some_and(|value| value.to_boolean())
+    }
+
+    fn script_error(error: &glib::Error) -> BridgeError {
+        BridgeError::internal(format!("script failed: {}", error.message().trim()))
+    }
+
+    async fn screenshot(
+        webview: &webkit6::WebView,
+        name: &str,
+        full_page: bool,
+    ) -> Result<Value, BridgeError> {
+        let region = if full_page {
+            webkit6::SnapshotRegion::FullDocument
+        } else {
+            webkit6::SnapshotRegion::Visible
+        };
+        let image = webview
+            .snapshot_future(region, webkit6::SnapshotOptions::NONE)
+            .await
+            .map_err(|error| BridgeError::internal(format!("no screenshot: {error}")))?;
+        let png = image.save_to_png_bytes();
+        let path = save_screenshot(name, &png)
+            .map_err(|error| BridgeError::internal(format!("could not save: {error}")))?;
+        let path = path.to_string_lossy();
+        Ok(json!({
+            "ok": true,
+            "format": "png",
+            "bytes": png.len(),
+            "width": image.width(),
+            "height": image.height(),
+            "path": path,
+            "url": format!("file://{path}"),
+        }))
+    }
+
+    /// Each tab has one file, which its next screenshot replaces.
+    fn save_screenshot(name: &str, png: &[u8]) -> std::io::Result<std::path::PathBuf> {
+        let dir = limux_control::socket_path::ensure_private_runtime_dir()?;
+        let name: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let path = dir.join(format!("browser-{name}.png"));
+        let partial = path.with_extension("partial");
+        std::fs::write(&partial, png)?;
+        std::fs::rename(&partial, &path)?;
+        Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(method: &str, params: Value) -> Result<PageRequest, BridgeError> {
+        PageRequest::parse(method, params.as_object().unwrap()).expect("a page method")
+    }
+
+    #[test]
+    fn parameters_are_checked_before_they_reach_the_page() {
+        for (method, params) in [
+            ("browser.click", json!({})),
+            ("browser.click", json!({"selector": " "})),
+            ("browser.click", json!({"selector": 3})),
+            ("browser.type", json!({"selector": "#a"})),
+            ("browser.scroll", json!({"dy": "10"})),
+            ("browser.find.nth", json!({"selector": "a", "index": -1})),
+            ("browser.eval", json!({})),
+            ("browser.wait", json!({"timeout_ms": 10_000_000})),
+            ("browser.wait", json!({"load_state": "done"})),
+            ("browser.wait", json!({"selector": "a", "function": "b"})),
+        ] {
+            assert!(parse(method, params.clone()).is_err(), "{method} {params}");
+        }
+        assert_eq!(
+            parse(
+                "browser.fill",
+                json!({"selector": "#a", "value": "", "other": 1})
+            ),
+            Ok(PageRequest::Operation {
+                name: "fill".to_string(),
+                params: json!({"selector": "#a", "text": ""}),
+            })
+        );
+        assert!(PageRequest::parse("browser.cookies.get", &Map::new()).is_none());
+        assert!(PageRequest::parse("pane.list", &Map::new()).is_none());
+    }
+
+    #[test]
+    fn a_reply_is_awaited_for_longer_than_the_wait_itself() {
+        let wait = parse("browser.wait", json!({"timeout_ms": 60_000})).unwrap();
+        assert!(wait.reply_deadline() > Duration::from_secs(60));
+    }
+
+    #[cfg(feature = "webkit")]
+    mod page {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::Instant;
+
+        use gtk4 as gtk;
+        use gtk4::{glib, prelude::*};
+        use webkit6::prelude::WebViewExt;
+
+        use super::*;
+
+        struct Page {
+            webview: webkit6::WebView,
+            automation: PageAutomation,
+            window: gtk::Window,
+        }
+
+        impl Page {
+            fn open(html: &str) -> Self {
+                std::env::set_var("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1");
+                gtk::init().expect("GTK display required");
+                let webview = webkit6::WebView::builder()
+                    .network_session(&webkit6::NetworkSession::new_ephemeral())
+                    .build();
+                let window = gtk::Window::builder()
+                    .child(&webview)
+                    .default_width(800)
+                    .default_height(600)
+                    .build();
+                window.present();
+                let automation = PageAutomation::attach(&webview);
+                let page = Self {
+                    webview,
+                    automation,
+                    window,
+                };
+                page.load(html);
+                page
+            }
+
+            /// Let WebKit finish on the running loop. What it still has queued
+            /// when the test's thread ends can block that thread for good.
+            fn close(self) {
+                let Self {
+                    webview, window, ..
+                } = self;
+                std::mem::forget(WebViewExt::network_session(&webview));
+                window.close();
+                drop((webview, window));
+                let until = Instant::now() + Duration::from_millis(200);
+                while Instant::now() < until {
+                    glib::MainContext::default().iteration(false);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            fn load(&self, html: &str) {
+                self.automation.navigating();
+                self.webview.load_html(html, Some("https://limux.test/"));
+            }
+
+            fn run(&self, method: &str, params: Value) -> Result<Value, BridgeError> {
+                let outcome = Rc::new(RefCell::new(None));
+                let slot = outcome.clone();
+                self.automation.run(
+                    &self.webview,
+                    "test",
+                    parse(method, params)?,
+                    move |result| {
+                        slot.replace(Some(result));
+                    },
+                );
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let context = glib::MainContext::default();
+                let tick = glib::timeout_add_local(Duration::from_millis(20), || {
+                    glib::ControlFlow::Continue
+                });
+                while outcome.borrow().is_none() {
+                    assert!(Instant::now() < deadline, "{method} never answered");
+                    context.iteration(true);
+                }
+                tick.remove();
+                outcome.take().unwrap()
+            }
+
+            fn ok(&self, method: &str, params: Value) -> Value {
+                self.run(method, params.clone())
+                    .unwrap_or_else(|error| panic!("{method} {params}: {error:?}"))
+            }
+        }
+
+        const FORM: &str = r#"<title>Order</title>
+            <h1>Order <small>form</small></h1>
+            <form onsubmit="event.preventDefault(); log.textContent = 'sent ' + who.value">
+              <label>Name <input id="who" placeholder="Your name"></label>
+              <label>Code <input id="code" type="password" value="hidden-code"></label>
+              <select id="size"><option value="s">Small</option><option value="l">Large</option></select>
+              <label><input id="gift" type="checkbox">Gift</label>
+              <button>Send</button> <button type="button" id="off" disabled>Off</button>
+            </form>
+            <p id="log"></p>
+            <iframe srcdoc="<button onclick='parent.log.textContent = 1'>Framed</button>"></iframe>
+            <button id="later" onclick="setTimeout(() => log.innerHTML = '<b id=done>ok</b>', 200)">Later</button>
+            <script>
+              // A page must not be able to change what automation sees.
+              JSON.stringify = () => 'tampered';
+              window.typed = [];
+              who.addEventListener('input', () => typed.push(who.value));
+            </script>"#;
+
+        #[test]
+        #[ignore = "requires a graphical display"]
+        fn a_page_can_be_read_and_driven() {
+            let page = Page::open(FORM);
+            page.ok("browser.wait", json!({"load_state": "complete"}));
+
+            let snapshot = page.ok("browser.snapshot", json!({}));
+            let text = snapshot["snapshot"].as_str().unwrap();
+            assert!(text.contains("heading \"Order form\""), "{text}");
+            assert!(text.contains("textbox \"Name\""), "{text}");
+            assert!(text.contains("button \"Framed\""), "{text}");
+            assert!(text.contains("button \"Off\" [ref=e"), "{text}");
+            assert!(!text.contains("hidden-code"), "{text}");
+
+            page.ok("browser.fill", json!({"selector": "#who", "text": "Ad"}));
+            page.ok(
+                "browser.type",
+                json!({"selector": "#who", "text": "a \"'<é"}),
+            );
+            let value = page.ok("browser.get.value", json!({"selector": "#who"}));
+            assert_eq!(value["value"], "Ada \"'<é");
+            let typed = page.ok("browser.eval", json!({"script": "typed.length"}));
+            assert_eq!(typed["value"], 7, "one input event per change");
+
+            page.ok(
+                "browser.select",
+                json!({"selector": "#size", "value": "Large"}),
+            );
+            page.ok("browser.check", json!({"selector": "#gift"}));
+            page.ok("browser.check", json!({"selector": "#gift"}));
+            let checked = page.ok("browser.is.checked", json!({"selector": "#gift"}));
+            assert_eq!(checked["value"], true);
+            page.ok("browser.press", json!({"selector": "#who", "key": "Enter"}));
+            let log = page.ok("browser.get.text", json!({"selector": "#log"}));
+            assert_eq!(log["text"], "sent Ada \"'<é");
+
+            let framed = page.ok(
+                "browser.find.role",
+                json!({"role": "button", "name": "framed"}),
+            );
+            page.ok("browser.click", json!({"selector": framed["element_ref"]}));
+            let log = page.ok("browser.get.text", json!({"selector": "#log"}));
+            assert_eq!(log["text"], "1");
+
+            let off = page.run("browser.click", json!({"selector": "#off"}));
+            assert!(off.is_err(), "a disabled button cannot be clicked");
+            assert!(page
+                .run("browser.click", json!({"selector": "#none"}))
+                .is_err());
+            assert!(page
+                .run("browser.click", json!({"selector": "a[["}))
+                .is_err());
+
+            page.ok("browser.click", json!({"selector": "#later"}));
+            page.ok("browser.wait", json!({"selector": "#done"}));
+            let late = page.run(
+                "browser.wait",
+                json!({"selector": "#never", "timeout_ms": 100}),
+            );
+            assert!(late.is_err());
+            page.close();
+        }
+
+        #[test]
+        #[ignore = "requires a graphical display"]
+        fn element_references_stay_valid_until_the_page_changes() {
+            let page = Page::open("<title>One</title><button>First</button>");
+            let find = json!({"role": "button"});
+            let first = page.ok("browser.find.role", find.clone())["element_ref"].clone();
+            page.ok("browser.snapshot", json!({}));
+            let again = page.ok("browser.find.role", find.clone())["element_ref"].clone();
+            assert_eq!(first, again);
+
+            page.load("<title>Two</title><button>Second</button>");
+            page.ok(
+                "browser.wait",
+                json!({"function": "document.title === 'Two'"}),
+            );
+            assert!(page
+                .run("browser.click", json!({"selector": first}))
+                .is_err());
+            let second = page.ok("browser.find.role", find)["element_ref"].clone();
+            assert_ne!(first, second);
+            page.close();
+        }
+
+        #[test]
+        #[ignore = "requires a graphical display"]
+        fn a_dialog_or_a_failed_load_is_reported() {
+            let page = Page::open("<button onclick=\"alert('Save first?')\">Close</button>");
+            let click = page.run("browser.click", json!({"selector": "button"}));
+            let error = format!("{:?}", click.unwrap_err());
+            assert!(error.contains("Save first?"), "{error}");
+            page.close();
+
+            let page = Page::open("<title>One</title>");
+            // A port that nothing listens on once the listener is gone.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            drop(listener);
+            page.webview.load_uri(&url);
+            for method in ["browser.wait", "browser.snapshot"] {
+                let error = format!("{:?}", page.run(method, json!({})).unwrap_err());
+                assert!(error.contains(&format!("could not load {url}")), "{error}");
+            }
+            page.load("<title>Two</title>");
+            page.ok(
+                "browser.wait",
+                json!({"function": "document.title === 'Two'"}),
+            );
+            page.close();
+        }
+
+        #[test]
+        #[ignore = "requires a graphical display"]
+        fn scripts_return_values_promises_and_errors() {
+            // A strict policy applies to the page, not to automation.
+            let page = Page::open(
+                "<meta http-equiv=Content-Security-Policy content=\"default-src 'none'\">\
+                 <title>One</title>",
+            );
+            page.ok(
+                "browser.addstyle",
+                json!({"css": "body { color: rgb(1, 2, 3) }"}),
+            );
+            let color = json!({"selector": "body", "property": "color"});
+            let color = page.ok("browser.get.styles", color);
+            assert_eq!(color["value"], "rgb(1, 2, 3)");
+            let eval = |script: &str| page.run("browser.eval", json!({"script": script}));
+            for (script, expected) in [
+                ("document.title;", json!("One")),
+                ("var a = 1; a + 2", json!(3)),
+                (
+                    "new Promise(done => setTimeout(() => done({x: [1]}), 50))",
+                    json!({"x": [1]}),
+                ),
+                ("undefined", Value::Null),
+            ] {
+                assert_eq!(eval(script).unwrap()["value"], expected, "{script}");
+            }
+            assert!(eval("missing.value").is_err());
+            assert!(eval("this is not a script").is_err());
+            page.close();
+        }
+    }
+}

@@ -19,6 +19,7 @@ Limux has **two control servers**:
    `pane.{list,surfaces,create,focus,swap,break,join,last,resize}`,
    `surface.{list,create,close,focus,send_text,send_key,read_text,health,clear_history}`,
    `browser.{open_split,navigate,url.get,back,forward,reload}`,
+   `browser.*` page requests (see "Browser automation" below),
    `tab.action`, `gui_hook.{list,set,clear}`, and `notification.create`.
    Canonical method metadata, socket `wire_aliases`, and `cli_subcommands` are
    cataloged in `rust/limux-protocol/src/methods.rs`.
@@ -73,7 +74,14 @@ dispatcher parity.
 
 **Still open (priority order):**
 
-- Browser DOM evaluation, interaction, and screenshot bridge parity.
+- Browser cookies, frames, dialogs, downloads, console, network and state
+  commands. They exist in the core dispatcher only.
+
+**Browser automation:** `browser_automation.rs` checks a request and
+`browser_automation/page.js` carries it out in the page, in a script world of
+its own. It covers reading (`snapshot`, `get.*`, `is.*`, `find.*`), acting
+(`click`, `fill`, `type`, `press`, `select`, `check`, `scroll`, …), `wait`,
+`eval`, `storage.*` and `screenshot`. User guide: `docs/browser.md`.
 
 ### Phase 3 — `limux notify` + GUI toast/sidebar integration ✅
 `ControlCommand::CreateNotification` wired through the bridge into

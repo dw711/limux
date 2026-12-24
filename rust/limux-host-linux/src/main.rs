@@ -1,4 +1,5 @@
 mod app_config;
+mod browser_automation;
 mod browser_link;
 mod browser_sandbox;
 mod control_bridge;

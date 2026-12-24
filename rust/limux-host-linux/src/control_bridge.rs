@@ -20,6 +20,7 @@ use limux_control::socket_path::{
 use limux_protocol::{parse_v1_command_envelope, V2Request, V2Response};
 use serde_json::{json, Map, Value};
 
+use crate::browser_automation::PageRequest;
 use crate::gui_hooks::{GuiHookEvent, GuiHookUpdate};
 use crate::workspace_color::WorkspaceColor;
 
@@ -30,6 +31,7 @@ const INVALID_PARAMS_CODE: i64 = -32602;
 const UNKNOWN_METHOD_CODE: i64 = -32601;
 const INTERNAL_ERROR_CODE: i64 = -32603;
 const NOT_FOUND_CODE: i64 = -32004;
+const TIMEOUT_CODE: i64 = -32008;
 const CONFLICT_CODE: i64 = -32009;
 
 const REPLY_DEADLINE: Duration = Duration::from_secs(5);
@@ -105,11 +107,15 @@ pub enum PaneCreateType {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BrowserControlAction {
-    Navigate { url: String },
+    Navigate {
+        url: String,
+    },
     GetUrl,
     Back,
     Forward,
     Reload,
+    /// Reads or drives the page.
+    Page(PageRequest),
 }
 
 /// Parser-level contract for the live-GTK `pane.create` route.
@@ -456,6 +462,10 @@ impl BridgeError {
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(INTERNAL_ERROR_CODE, message)
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(TIMEOUT_CODE, message)
     }
 }
 
@@ -1119,6 +1129,27 @@ fn await_reply(
     }
 }
 
+fn browser_action(
+    params: &Map<String, Value>,
+    action: BrowserControlAction,
+) -> Result<(ControlCommand, mpsc::Receiver<BridgeResult>), BridgeError> {
+    let mut params = params.clone();
+    if matches!(action, BrowserControlAction::Page(_)) {
+        // `name` and `index` say what to look for in the page.
+        params.retain(|key, _| ["workspace_id", "surface_id", "id"].contains(&key.as_str()));
+    }
+    let target = parse_optional_workspace_target(&params, true)?;
+    let surface_hint = optional_surface_handle(&params, &["surface_id", "id"])?;
+    let (reply, rx) = mpsc::channel();
+    let command = ControlCommand::BrowserAction {
+        target,
+        surface_hint,
+        action,
+        reply,
+    };
+    Ok((command, rx))
+}
+
 fn handle_method(
     id: Option<Value>,
     method: &str,
@@ -1131,6 +1162,7 @@ fn handle_method(
         Err(error) => return error_response(id, error),
     };
 
+    let mut reply_deadline = REPLY_DEADLINE;
     let queued = match method {
         "system.ping" => return V2Response::success(id, json!({ "pong": true })),
         "system.capabilities" => {
@@ -1754,14 +1786,6 @@ fn handle_method(
         }
         "browser.navigate" | "browser.url.get" | "browser.back" | "browser.forward"
         | "browser.reload" => {
-            let target = match parse_optional_workspace_target(params, true) {
-                Ok(target) => target,
-                Err(error) => return error_response(id, error),
-            };
-            let surface_hint = match optional_surface_handle(params, &["surface_id", "id"]) {
-                Ok(surface_hint) => surface_hint,
-                Err(error) => return error_response(id, error),
-            };
             let action = match method {
                 "browser.navigate" => match optional_browser_url(params) {
                     Ok(Some(url)) => BrowserControlAction::Navigate { url },
@@ -1779,16 +1803,10 @@ fn handle_method(
                 "browser.reload" => BrowserControlAction::Reload,
                 _ => unreachable!(),
             };
-            let (reply, rx) = mpsc::channel();
-            (
-                ControlCommand::BrowserAction {
-                    target,
-                    surface_hint,
-                    action,
-                    reply,
-                },
-                rx,
-            )
+            match browser_action(params, action) {
+                Ok(queued) => queued,
+                Err(error) => return error_response(id, error),
+            }
         }
         "notification.create" => {
             // Title is required; subtitle and body are optional. This mirrors
@@ -1821,10 +1839,23 @@ fn handle_method(
             )
         }
         _ => {
-            return error_response(
-                id,
-                BridgeError::new(UNKNOWN_METHOD_CODE, format!("unknown method: {method}")),
-            );
+            let action = match PageRequest::parse(method, params) {
+                Some(Ok(request)) => {
+                    reply_deadline = request.reply_deadline();
+                    BrowserControlAction::Page(request)
+                }
+                Some(Err(error)) => return error_response(id, error),
+                None => {
+                    return error_response(
+                        id,
+                        BridgeError::new(UNKNOWN_METHOD_CODE, format!("unknown method: {method}")),
+                    )
+                }
+            };
+            match browser_action(params, action) {
+                Ok(queued) => queued,
+                Err(error) => return error_response(id, error),
+            }
         }
     };
 
@@ -1832,7 +1863,7 @@ fn handle_method(
 
     let delivery = Arc::new(Delivery::default());
     dispatch(command, &delivery);
-    await_reply(id, &reply_rx, &delivery, REPLY_DEADLINE)
+    await_reply(id, &reply_rx, &delivery, reply_deadline)
 }
 
 fn error_response(id: Option<Value>, error: BridgeError) -> V2Response {
@@ -3509,6 +3540,27 @@ mod tests {
             },
         );
         assert_eq!(nav.error, None);
+
+        // In a page request, `name` and `index` are not a workspace.
+        let find = dispatch_request(
+            r#"{"id":4,"method":"browser.find.role","params":{"surface_id":"surface:4:tab","role":"button","name":"Send"}}"#,
+            &|command| match command {
+                ControlCommand::BrowserAction {
+                    target,
+                    surface_hint,
+                    action: BrowserControlAction::Page(PageRequest::Operation { name, params }),
+                    reply,
+                } => {
+                    assert_eq!(target, WorkspaceTarget::Active);
+                    assert_eq!(surface_hint.as_deref(), Some("4:tab"));
+                    assert_eq!(name, "find.role");
+                    assert_eq!(params, json!({ "role": "button", "name": "Send" }));
+                    reply.send(Ok(json!({ "ok": true }))).unwrap();
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+        );
+        assert_eq!(find.error, None);
 
         for (method, params) in [
             ("pane.swap", json!({ "pane_id": "1" })),
