@@ -499,6 +499,8 @@ for regression in \
   window::pane_close_tests::inline_rename_commit_returns_the_focus_to_the_workspace \
   window::pane_close_tests::notification_panel_opens_the_terminal_behind_a_notification \
   window::pane_close_tests::command_palette_runs_commands_on_the_pane_in_use \
+  window::pane_close_tests::notifications_follow_moved_tabs_and_forget_closed_ones \
+  window::pane_close_tests::a_panel_fits_in_a_window_narrower_than_the_panel \
   window::pane_close_tests::passive_rename_focus_restore_preserves_manual_tab_unread \
   window::pane_close_tests::a_quick_failure_in_a_late_started_terminal_is_held \
   keybind_editor::tests::recording_takes_the_key_before_the_application_shortcut_runs \
