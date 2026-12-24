@@ -4160,6 +4160,17 @@ impl BrowserShortcutTarget {
         }
     }
 
+    /// Call `done` once the tab can open another page, or with the reason why
+    /// it cannot.
+    pub fn before_navigation(&self, done: impl FnOnce(Result<(), BridgeError>) + 'static) {
+        #[cfg(feature = "webkit")]
+        if let Some(live) = self.live() {
+            live.automation.before_navigation(&live.webview, done);
+            return;
+        }
+        done(Ok(()));
+    }
+
     /// Read or drive the page. `done` gets the result once the page answers.
     pub fn run_page_request(
         &self,

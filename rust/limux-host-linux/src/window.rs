@@ -8119,27 +8119,34 @@ fn handle_control_command(state: &State, command: ControlCommand) {
             browser_target.record_console();
             match action {
                 crate::control_bridge::BrowserControlAction::Navigate { url } => {
-                    let Some((_, updated_title)) =
-                        pane::navigate_browser_surface(&pane_widget, tab_hint.as_deref(), &url)
-                    else {
-                        let _ =
-                            reply.send(Err(BridgeError::not_found("browser surface not found")));
-                        return;
-                    };
-                    request_session_save(state);
-                    if let Some(map) = payload.as_object_mut() {
-                        map.insert(
-                            "browser".to_string(),
-                            serde_json::json!({
-                                "open": true,
-                                "url": url,
-                                "title": updated_title,
-                            }),
-                        );
-                        map.insert("url".to_string(), serde_json::Value::String(url));
-                        map.insert("ok".to_string(), serde_json::Value::Bool(true));
-                    }
-                    let _ = reply.send(Ok(payload));
+                    let state = state.clone();
+                    browser_target.before_navigation(move |free| {
+                        if let Err(error) = free {
+                            let _ = reply.send(Err(error));
+                            return;
+                        }
+                        let Some((_, updated_title)) =
+                            pane::navigate_browser_surface(&pane_widget, tab_hint.as_deref(), &url)
+                        else {
+                            let _ = reply
+                                .send(Err(BridgeError::not_found("browser surface not found")));
+                            return;
+                        };
+                        request_session_save(&state);
+                        if let Some(map) = payload.as_object_mut() {
+                            map.insert(
+                                "browser".to_string(),
+                                serde_json::json!({
+                                    "open": true,
+                                    "url": url,
+                                    "title": updated_title,
+                                }),
+                            );
+                            map.insert("url".to_string(), serde_json::Value::String(url));
+                            map.insert("ok".to_string(), serde_json::Value::Bool(true));
+                        }
+                        let _ = reply.send(Ok(payload));
+                    });
                 }
                 crate::control_bridge::BrowserControlAction::Page(request) => {
                     let surface_id = payload["surface_id"].as_str().unwrap_or("tab").to_string();

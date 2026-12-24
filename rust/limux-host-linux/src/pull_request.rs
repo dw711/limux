@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::thread::JoinHandle;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use gtk4::glib;
@@ -19,6 +19,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Lookups that can run at the same time, so that one that hangs does not hold
 /// up the other workspaces.
 const MAX_LOOKUPS: usize = 3;
+/// Time for the last output to arrive once the command has ended.
+const READ_LIMIT: Duration = Duration::from_secs(1);
 const MAX_ANSWER_LEN: u64 = 1024 * 1024;
 /// Branches not seen for this long are forgotten.
 const FORGET_AFTER: Duration = Duration::from_secs(3600);
@@ -96,7 +98,8 @@ pub fn look_up(checkout: &Checkout) -> Lookup {
 }
 
 /// Run a command to its end and return whether it succeeded and what it wrote.
-/// `None` means that it took too long. Nothing it started is left behind.
+/// `None` means that it took too long. What it started is
+/// stopped too, unless that moved to a session of its own.
 fn run(mut command: Command, limit: Duration) -> std::io::Result<Option<(bool, String, String)>> {
     let mut child = command
         .stdin(Stdio::null())
@@ -134,25 +137,30 @@ fn run(mut command: Command, limit: Duration) -> std::io::Result<Option<(bool, S
     // SAFETY: signals only the group that this child was started in.
     unsafe { libc::kill(-group, libc::SIGKILL) };
     let status = child.wait()?;
-    let (stdout, stderr) = (stdout.join(), stderr.join());
-    Ok(finished.then(|| {
-        (
-            status.success(),
-            stdout.unwrap_or_default(),
-            stderr.unwrap_or_default(),
-        )
-    }))
+    if !finished {
+        return Ok(None);
+    }
+    // A program that left the group can still hold the pipes open.
+    let (Ok(stdout), Ok(stderr)) = (
+        stdout.recv_timeout(READ_LIMIT),
+        stderr.recv_timeout(READ_LIMIT),
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some((status.success(), stdout, stderr)))
 }
 
-fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<String> {
+fn read_in_background(pipe: Option<impl Read + Send + 'static>) -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(pipe) = pipe {
             // What could be read so far is enough.
             let _ = pipe.take(MAX_ANSWER_LEN).read_to_end(&mut bytes);
         }
-        String::from_utf8_lossy(&bytes).into_owned()
-    })
+        let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    receiver
 }
 
 fn read_answer(success: bool, stdout: &str, stderr: &str) -> Lookup {
@@ -297,6 +305,8 @@ mod tests {
         assert_eq!(left.map(|(success, ..)| success), Some(true));
         let hung = run(shell("sleep 30 & sleep 30"), Duration::from_millis(200)).unwrap();
         assert_eq!(hung, None);
+        let escaped = run(shell("setsid sleep 15 & sleep 0.2"), LOOKUP_TIMEOUT).unwrap();
+        assert_eq!(escaped, None);
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(run(Command::new("/nonexistent"), LOOKUP_TIMEOUT).is_err());
     }

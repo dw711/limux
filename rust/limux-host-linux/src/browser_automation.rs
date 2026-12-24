@@ -594,6 +594,29 @@ mod live {
             });
         }
 
+        /// Hand `done` an error if a dialog keeps the page from being replaced.
+        pub fn before_navigation(
+            &self,
+            webview: &webkit6::WebView,
+            done: impl FnOnce(Result<(), BridgeError>) + 'static,
+        ) {
+            if self.dialog.borrow().is_none() {
+                done(Ok(()));
+                return;
+            }
+            // Someone may have answered it; then a script runs again.
+            let probe = PageRequest::Operation {
+                name: "get.title".to_string(),
+                params: json!({}),
+            };
+            self.run(webview, "", probe, move |result| {
+                done(match result {
+                    Err(error) if error.is_conflict() => Err(error),
+                    _ => Ok(()),
+                });
+            });
+        }
+
         fn check_loaded(&self) -> Result<(), BridgeError> {
             match self.load_error.borrow().as_ref() {
                 Some(message) => Err(BridgeError::internal(message.clone())),
@@ -1153,6 +1176,17 @@ mod tests {
             let click = page.run("browser.click", json!({"selector": "button"}));
             let error = format!("{:?}", click.unwrap_err());
             assert!(error.contains("Save first?"), "{error}");
+            let refused = Rc::new(RefCell::new(None));
+            page.automation.before_navigation(&page.webview, {
+                let refused = refused.clone();
+                move |result| {
+                    refused.replace(Some(result.is_err()));
+                }
+            });
+            while refused.borrow().is_none() {
+                glib::MainContext::default().iteration(true);
+            }
+            assert_eq!(refused.take(), Some(true));
             page.close();
 
             let page = Page::open("<title>One</title>");

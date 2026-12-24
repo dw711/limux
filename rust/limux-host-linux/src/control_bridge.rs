@@ -456,6 +456,10 @@ impl BridgeError {
         Self::new(NOT_FOUND_CODE, message)
     }
 
+    pub fn is_conflict(&self) -> bool {
+        self.code == CONFLICT_CODE
+    }
+
     pub fn conflict(message: impl Into<String>) -> Self {
         Self::new(CONFLICT_CODE, message)
     }
