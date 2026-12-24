@@ -9,6 +9,8 @@ A workspace is one project: a folder, a split layout, tabs, and a name.
 - Right-click a workspace in the sidebar for rename, color, group, and autostart.
 - Drag workspaces to reorder them or move them into a group. Use the star to pin favorites.
 
+Under each workspace, the sidebar shows a git branch and the TCP ports that programs in its terminals listen on, refreshed every two seconds. The branch is that of the terminal you last used in the workspace, and none is shown while that is an SSH terminal. Point at the ports to see all of them. To hide the line, turn off **Settings > General > Show git branch and ports**.
+
 Limux saves workspaces, layouts, and tabs, and restores them the next time it starts. When you switch back to a workspace, you return to the pane you last used there, with its active tab.
 
 ## Finding the terminal that needs you

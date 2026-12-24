@@ -425,6 +425,7 @@ for regression in \
   settings_editor::terminal_font_group::tests::terminal_font_controls_update_auto_style_rollback_and_reset \
   window::terminal_font_tests::terminal_font_config_updates_live_and_new_ghostty_surfaces \
   window::tests::hidden_workspace_path_does_not_reserve_sidebar_row_height \
+  window::workspace_status::tests::status_line_takes_no_room_until_it_has_something_to_show \
   terminal::tests::submenu_popovers_never_grab \
   terminal::tests::clipboard_toast_never_retains_its_terminal \
   terminal::tests::repeated_copies_show_a_single_clipboard_toast \
@@ -496,6 +497,7 @@ command -v xdotool >/dev/null || {
 for regression in \
   shortcut_config::tests::default_shortcuts_work_on_other_layouts \
   window::pane_close_tests::inline_rename_commit_returns_the_focus_to_the_workspace \
+  window::pane_close_tests::sidebar_branch_follows_the_pane_in_use \
   window::pane_close_tests::passive_rename_focus_restore_preserves_manual_tab_unread \
   window::pane_close_tests::a_quick_failure_in_a_late_started_terminal_is_held \
   keybind_editor::tests::recording_takes_the_key_before_the_application_shortcut_runs \

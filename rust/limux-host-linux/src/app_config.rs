@@ -230,6 +230,8 @@ pub struct AppearanceConfig {
     pub ghostty_color_scheme: ColorScheme,
     pub ui_scale: UiScale,
     pub show_workspace_path: bool,
+    /// Git branch and listening ports in the sidebar.
+    pub show_workspace_status: bool,
     pub unread_color: UnreadColor,
 }
 
@@ -241,6 +243,7 @@ impl Default for AppearanceConfig {
             ghostty_color_scheme: ColorScheme::default(),
             ui_scale: UiScale::default(),
             show_workspace_path: true,
+            show_workspace_status: true,
             unread_color: UnreadColor::default(),
         }
     }
@@ -558,6 +561,11 @@ fn parse_app_config_value(root: &Value) -> AppConfig {
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    let show_workspace_status = appearance
+        .and_then(|appearance| appearance.get("show_workspace_status"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
     let unread_color = appearance
         .and_then(|appearance| appearance.get("unread_color"))
         .and_then(Value::as_str)
@@ -650,6 +658,7 @@ fn parse_app_config_value(root: &Value) -> AppConfig {
             ghostty_color_scheme,
             ui_scale,
             show_workspace_path,
+            show_workspace_status,
             unread_color,
         },
         workspace: WorkspaceConfig {
@@ -769,6 +778,10 @@ fn config_to_map(config: &AppConfig) -> Map<String, Value> {
     appearance.insert(
         "show_workspace_path".to_string(),
         json!(config.appearance.show_workspace_path),
+    );
+    appearance.insert(
+        "show_workspace_status".to_string(),
+        json!(config.appearance.show_workspace_status),
     );
     if !config.appearance.ui_scale.is_default() {
         appearance.insert(
@@ -971,7 +984,8 @@ fn ensure_default_config_file(path: &Path) -> std::io::Result<()> {
         "appearance": {
             "color_scheme": "dark",
             "ghostty_color_scheme": "dark",
-            "show_workspace_path": true
+            "show_workspace_path": true,
+            "show_workspace_status": true
         },
         "focus": {
             "hover_terminal_focus": false
@@ -1511,6 +1525,25 @@ mod tests {
         assert_eq!(
             parsed["appearance"]["show_workspace_path"],
             Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn workspace_status_visibility_round_trips() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = settings_path_in(dir.path());
+        fs::create_dir_all(path.parent().expect("config dir")).expect("create config dir");
+        assert!(AppConfig::default().appearance.show_workspace_status);
+
+        let mut config = AppConfig::default();
+        config.appearance.show_workspace_status = false;
+        save_over(&path, &config).expect("save workspace status visibility");
+
+        assert!(
+            !load_from_path(&path)
+                .config
+                .appearance
+                .show_workspace_status
         );
     }
 
