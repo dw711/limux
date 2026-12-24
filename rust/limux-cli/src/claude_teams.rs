@@ -340,8 +340,9 @@ pub async fn tmux(client: &mut Client, args: &[String]) -> Result<()> {
     if state != before {
         state.save(&team)?;
     }
-    // Claude Code takes a second or two to end. At its own exit the lead closes
-    // every teammate at the same time and waits only a moment.
+    // Claude Code can take a while to end, for example when it runs hooks. At
+    // its own exit the lead closes every teammate at the same time and waits
+    // only a moment.
     drop(lock);
     for pane in closing {
         if let Some(start) = pane.start {
