@@ -9,10 +9,11 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::Read as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -27,8 +28,8 @@ use crate::agent_hooks::{now_seconds, tab_identity, write_private_file, AgentKin
 use crate::command_args::{checked_args, split_text_args};
 use crate::{
     agent_ancestor_process, agent_launch_command, env_opt, get_string, hook_cli_command,
-    hook_session_id, hook_str, nonempty, parse_flag, parse_opt, shell_single_quote, Client,
-    CommandOutput,
+    hook_command, hook_session_id, hook_str, nonempty, parse_flag, parse_opt, shell_single_quote,
+    Client, CommandOutput,
 };
 use store::{
     worker_of_terminal, HookEvent, ProcessId, Worker, WorkerHook, WorkerState, WorkerStore,
@@ -42,6 +43,8 @@ const GROUP: &str = "Agent workers";
 const MAX_TASK_BYTES: usize = 100 * 1024;
 const WAIT_POLL: Duration = Duration::from_millis(500);
 const DEFAULT_WAIT: Duration = Duration::from_secs(100);
+/// How long an agent may take to exit before its worktree is removed.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Agents drop an Enter that arrives together with the paste before it.
 const PASTE_SETTLE: Duration = Duration::from_millis(200);
 
@@ -118,6 +121,62 @@ fn agent_arguments(
         _ => arguments.push(prompt),
     }
     arguments
+}
+
+/// The first Claude Code that knows every hook below. An older one ignores the
+/// whole settings that name a hook it does not know.
+const CLAUDE_WORKER_HOOKS_SINCE: [u32; 3] = [2, 1, 78];
+
+/// Hooks that only a worker needs: what it asks, that it got the answer, and that
+/// its turn failed. They are for this one agent, so the user's settings stay as
+/// they are.
+fn claude_worker_settings(executable: &str, extra: &[String]) -> Result<Option<String>> {
+    // Claude Code only reads one --settings, and the user's own goes first.
+    let has_settings = extra
+        .iter()
+        .any(|arg| arg == "--settings" || arg.starts_with("--settings="));
+    if has_settings {
+        return Ok(None);
+    }
+    let version = Command::new(executable)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let is_known = version
+        .ok()
+        .and_then(|output| claude_version(&String::from_utf8_lossy(&output.stdout)))
+        .is_some_and(|version| version >= CLAUDE_WORKER_HOOKS_SINCE);
+    if !is_known {
+        return Ok(None);
+    }
+    let mut hooks = serde_json::Map::new();
+    for (event, limux_event) in [
+        ("PermissionRequest", "permission-request"),
+        ("PostToolUse", "post-tool-use"),
+        ("PostToolUseFailure", "post-tool-use"),
+        ("StopFailure", "stop-failure"),
+    ] {
+        let command = hook_command(AgentKind::Claude, limux_event, false)?;
+        hooks.insert(
+            event.to_string(),
+            json!([{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": command, "timeout": 5}],
+            }]),
+        );
+    }
+    Ok(Some(format!("--settings={}", json!({ "hooks": hooks }))))
+}
+
+/// The version in the output of `claude --version`, `2.1.358 (Claude Code)`.
+fn claude_version(output: &str) -> Option<[u32; 3]> {
+    let mut parts = output
+        .split_whitespace()
+        .next()?
+        .split('.')
+        .map(|part| part.parse().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
 }
 
 fn resolve_agent(args: &[String]) -> Result<(&'static str, String)> {
@@ -248,6 +307,7 @@ fn launch(client: &Client, args: &[String]) -> Result<(Value, String)> {
         worker.workspace_id =
             nonempty(env_opt("LIMUX_WORKSPACE_ID")).or(worker.workspace_id.take());
         worker.session_id = None;
+        worker.agent_process = None;
         worker.set_state(WorkerState::Working);
         Ok(worker.clone())
     })?;
@@ -259,7 +319,11 @@ fn launch(client: &Client, args: &[String]) -> Result<(Value, String)> {
                 .ok_or_else(|| anyhow!("unknown agent {}", worker.agent))?;
             let allowed = [format!("{limux} coordinator report")];
             let prompt = briefing::worker(&worker, &limux);
-            let arguments = agent_arguments(&worker.agent, &worker.agent_args, &allowed, prompt);
+            let mut extra = worker.agent_args.clone();
+            if worker.agent == "claude" {
+                extra.extend(claude_worker_settings(&executable, &extra)?);
+            }
+            let arguments = agent_arguments(&worker.agent, &extra, &allowed, prompt);
             exec_agent(&executable, arguments, Some(name))
         }
         Err(error) => error,
@@ -341,6 +405,8 @@ async fn dispatch(client: &mut Client, args: &[String]) -> Result<(Value, String
         process: None,
         has_hooks: hooks_installed(agent),
         session_id: None,
+        agent_process: None,
+        asks_about: None,
         seen: false,
         created_at: now,
         updated_at: now,
@@ -659,12 +725,20 @@ async fn wait(client: &mut Client, args: &[String]) -> Result<(Value, String)> {
         let stopped: Vec<Worker> = workers
             .iter()
             .filter(|worker| is_watched(worker))
-            .filter(|worker| worker.state.is_settled() && (!names.is_empty() || !worker.seen))
+            .filter(|worker| worker.state.is_settled())
+            // A question that was already returned is up to the user.
+            .filter(|worker| !worker.seen || (!names.is_empty() && !worker.is_under_way()))
             .cloned()
             .collect();
         let running: Vec<&str> = workers
             .iter()
-            .filter(|worker| is_watched(worker) && !worker.state.is_settled())
+            .filter(|worker| is_watched(worker) && worker.is_under_way())
+            .map(|worker| worker.name.as_str())
+            .collect();
+        let asking: Vec<&str> = workers
+            .iter()
+            .filter(|worker| is_watched(worker) && worker.is_under_way())
+            .filter(|worker| worker.state == WorkerState::NeedsInput)
             .map(|worker| worker.name.as_str())
             .collect();
         let timed_out = deadline.is_some_and(|deadline| Instant::now() >= deadline);
@@ -687,11 +761,18 @@ async fn wait(client: &mut Client, args: &[String]) -> Result<(Value, String)> {
         text.push(match (running.is_empty(), stopped.is_empty()) {
             (true, true) => "no worker is running".to_string(),
             (true, false) => "no other worker is running".to_string(),
-            (false, _) => format!("still working: {}", running.join(", ")),
+            (false, _) => format!("still running: {}", running.join(", ")),
         });
+        if !asking.is_empty() {
+            text.push(format!(
+                "waiting for the user's answer: {}",
+                asking.join(", ")
+            ));
+        }
         let payload = json!({
             "stopped": worker_rows(&stopped),
             "running": running,
+            "needs_input": asking,
             "timed_out": stopped.is_empty() && !running.is_empty(),
         });
         return Ok((payload, text.join("\n\n")));
@@ -779,9 +860,11 @@ async fn close(client: &mut Client, args: &[String]) -> Result<(Value, String)> 
     )?;
     let workers = refresh_with_workspaces(client).await?;
     let worker = find(&workers, name)?.clone();
-    let stops_work = worker.is_active() && !worker.state.is_settled();
-    if stops_work && !parse_flag(&args, "--force") {
-        bail!("{name} is still working; wait for it, or stop it with --force");
+    if worker.is_active() && worker.is_under_way() && !parse_flag(&args, "--force") {
+        bail!(
+            "{name} is not finished ({}); wait for it, or stop it with --force",
+            worker.state.as_str()
+        );
     }
     let remove_worktree = parse_flag(&args, "--remove-worktree");
     if remove_worktree {
@@ -789,12 +872,7 @@ async fn close(client: &mut Client, args: &[String]) -> Result<(Value, String)> 
             .worktree
             .as_ref()
             .ok_or_else(|| anyhow!("{name} has no worktree"))?;
-        if worktree::has_changes(record)? {
-            bail!(
-                "nothing was closed: {} has changes that are not committed",
-                record.path.display()
-            );
-        }
+        worktree::check_removable(record).context("nothing was closed")?;
     }
     if let (Some(workspace_id), true) = (&worker.workspace_id, worker.state != WorkerState::Closed)
     {
@@ -817,15 +895,19 @@ async fn close(client: &mut Client, args: &[String]) -> Result<(Value, String)> 
     let mut text = format!("OK closed {name}");
     if let Some(record) = &worker.worktree {
         if remove_worktree {
-            worktree::remove(record).with_context(|| {
+            // It may still write while it shuts down.
+            let deadline = Instant::now() + CLOSE_TIMEOUT;
+            while worker.is_running() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let kept_on = worktree::remove(record).with_context(|| {
                 format!(
                     "closed {name}, but kept its worktree {}",
                     record.path.display()
                 )
             })?;
             text.push_str(&format!(
-                "\nremoved its worktree; its commits are on the branch {}",
-                record.branch
+                "\nremoved its worktree; its commits are on {kept_on}"
             ));
         } else {
             text.push_str(&format!(
@@ -929,6 +1011,19 @@ pub(crate) async fn note_hook(
         && matches!(worker.state, WorkerState::Done | WorkerState::Blocked)
 }
 
+/// Identifies a tool call. The permission request does not have its id.
+fn tool_call(payload: &Value) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for key in ["tool_name", "tool_input"] {
+        payload
+            .get(key)
+            .map(Value::to_string)
+            .unwrap_or_default()
+            .hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn hook_event(agent: AgentKind, event: &str, payload: &Value) -> HookEvent {
     if agent == AgentKind::OpenCode {
         // Its plugin sends most events under one name, with the real one inside.
@@ -943,6 +1038,8 @@ fn hook_event(agent: AgentKind, event: &str, payload: &Value) -> HookEvent {
         "SessionStart" | "session-start" => HookEvent::SessionStarted,
         "UserPromptSubmit" | "prompt-submit" => HookEvent::PromptSubmitted,
         "PreInvocation" | "pre-invocation" => HookEvent::Invoked,
+        "PermissionRequest" | "permission-request" => HookEvent::AsksPermission(tool_call(payload)),
+        "PostToolUse" | "post-tool-use" => HookEvent::ToolFinished(tool_call(payload)),
         "Notification" | "notification" => match hook_str(payload, &["notification_type"]) {
             // Any other type tells about something that needs no answer.
             None
@@ -1256,6 +1353,37 @@ mod tests {
                 "{agent:?} {event} {payload}"
             );
         }
+    }
+
+    #[test]
+    fn worker_hooks_need_a_claude_that_knows_them() {
+        for (output, known) in [
+            ("2.1.358 (Claude Code)\n", true),
+            ("2.1.78 (Claude Code)", true),
+            ("2.1.77 (Claude Code)", false),
+            ("1.9.99", false),
+            ("3.0.0", true),
+        ] {
+            assert_eq!(
+                claude_version(output).unwrap() >= CLAUDE_WORKER_HOOKS_SINCE,
+                known,
+                "{output}"
+            );
+        }
+        assert_eq!(claude_version("Claude Code"), None);
+
+        let own = strings(&["--settings={}"]);
+        assert_eq!(claude_worker_settings("claude", &own).unwrap(), None);
+        assert_eq!(claude_worker_settings("/no/claude", &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_permission_is_matched_to_the_tool_that_ran() {
+        let ask = json!({"tool_name": "Bash", "tool_input": {"command": "ls"}});
+        let ran = json!({"tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_use_id": "1"});
+        let other = json!({"tool_name": "Bash", "tool_input": {"command": "ps"}});
+        assert_eq!(tool_call(&ask), tool_call(&ran));
+        assert_ne!(tool_call(&ask), tool_call(&other));
     }
 
     #[test]

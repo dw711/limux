@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 /// Says what it was started with, then runs until its input ends.
 const AGENT: &str = r#"#!/bin/sh
+[ "$1" = --version ] && echo "2.1.358 (Claude Code)" && exit
 printf '%s\n' "$PWD" "$LIMUX_WORKER" "$@" > "$HOME/started.tmp"
 mv "$HOME/started.tmp" "$HOME/started"
 read -r line
@@ -185,11 +186,14 @@ fn a_worker_is_followed_from_dispatch_to_close() {
 
     let (mut agent, started) = fixture.launch("api");
     assert_eq!(started[..3], [path, "api", "--verbose"]);
+    let settings = started[3].strip_prefix("--settings=").unwrap();
+    let settings: Value = serde_json::from_str(settings).unwrap();
+    assert!(settings["hooks"]["StopFailure"].is_array(), "{settings}");
     assert!(
-        started[3].starts_with("--allowedTools=Bash("),
+        started[4].starts_with("--allowedTools=Bash("),
         "{started:?}"
     );
-    assert_eq!(started[4], "--");
+    assert_eq!(started[5], "--");
     assert_eq!(started.last().unwrap(), "fix it's -h");
     let waited = fixture.json(&["wait", "--timeout", "0"]);
     assert_eq!(waited["running"], json!(["api"]));
@@ -208,8 +212,23 @@ fn a_worker_is_followed_from_dispatch_to_close() {
         .error(&["message", "api", "go on"])
         .contains("--force"));
     assert!(fixture.requests("surface.send_text").is_empty());
-
-    fixture.hook("prompt-submit", session.clone());
+    // The worker goes on once the user answers, so it is neither finished nor
+    // safe to close, and the question is not returned again.
+    for args in [
+        &["wait", "--timeout", "0"][..],
+        &["wait", "api", "--timeout", "0"],
+    ] {
+        let waited = fixture.json(args);
+        assert_eq!(waited["stopped"], json!([]), "{args:?}");
+        assert_eq!(waited["running"], json!(["api"]), "{args:?}");
+        assert_eq!(waited["needs_input"], json!(["api"]), "{args:?}");
+        assert_eq!(waited["timed_out"], true, "{args:?}");
+    }
+    assert!(fixture.error(&["close", "api"]).contains("not finished"));
+    let tool = json!({"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": "ls"}});
+    fixture.hook("permission-request", tool.clone());
+    fixture.hook("post-tool-use", tool);
+    assert_eq!(fixture.json(&["list"])["workers"][0]["state"], "working");
     let report = fixture
         .worker_cli()
         .env("LIMUX_WORKER", "api")
@@ -224,6 +243,11 @@ fn a_worker_is_followed_from_dispatch_to_close() {
         notified,
         "a report already told the user"
     );
+    // An error after the report does not take it back.
+    fixture.hook(
+        "stop-failure",
+        json!({"session_id": "s1", "error": "rate_limit"}),
+    );
     let waited = fixture.json(&["wait", "--timeout", "5"]);
     assert_eq!(waited["stopped"][0]["state"], "done");
     assert_eq!(waited["stopped"][0]["summary"], "fixed -h");
@@ -237,7 +261,7 @@ fn a_worker_is_followed_from_dispatch_to_close() {
     assert_eq!(sent["surface_id"], "tab-worker");
     assert_eq!(sent["text"], "Message from the coordinator: now the docs");
     assert_eq!(fixture.requests("surface.send_key")[0]["key"], "Enter");
-    assert!(fixture.error(&["close", "api"]).contains("still working"));
+    assert!(fixture.error(&["close", "api"]).contains("not finished"));
 
     drop(agent.stdin.take());
     agent.wait().unwrap();

@@ -81,47 +81,117 @@ pub(crate) fn plan(folder: &Path, branch: &str) -> Result<WorktreePlan> {
 
 pub(crate) fn create(plan: &WorktreePlan) -> Result<()> {
     let WorktreeRecord { repo, path, branch } = &plan.record;
-    let path = path.to_string_lossy();
+    if path.exists() {
+        bail!("{} already exists", path.display());
+    }
+    let target = path.to_string_lossy();
     let args: &[&str] = if plan.branch_exists {
-        &["worktree", "add", &path, branch]
+        &["worktree", "add", &target, branch]
     } else {
-        &["worktree", "add", "-b", branch, &path]
+        &["worktree", "add", "-b", branch, &target]
     };
-    git(repo, args).context("could not create the worktree")?;
+    if let Err(error) = git(repo, args) {
+        // Git keeps the worktree when only its post-checkout hook failed.
+        if path.exists() {
+            undo(plan);
+        }
+        return Err(error.context("could not create the worktree"));
+    }
     if !plan.cwd.is_dir() {
-        let missing = plan.cwd.display().to_string();
         undo(plan);
-        bail!("{missing} is not in the commit that the worktree was made from");
+        bail!(
+            "{} is not in the commit that the worktree was made from",
+            plan.cwd.display()
+        );
     }
     Ok(())
 }
 
 /// Removes a worktree that no agent has used yet.
 pub(crate) fn undo(plan: &WorktreePlan) {
-    let _ = remove(&plan.record);
+    let WorktreeRecord { repo, path, branch } = &plan.record;
+    let _ = git(
+        repo,
+        &["worktree", "remove", "--force", &path.to_string_lossy()],
+    );
+    remove_empty_parent(path);
     if !plan.branch_exists {
-        let _ = git(&plan.record.repo, &["branch", "-d", &plan.record.branch]);
+        let _ = git(repo, &["branch", "-d", branch]);
     }
 }
 
-/// Whether removing the worktree would lose work.
-pub(crate) fn has_changes(worktree: &WorktreeRecord) -> Result<bool> {
-    if !worktree.path.exists() {
-        return Ok(false);
+/// Fails when removing the worktree would lose work. Returns a branch or tag
+/// that keeps its commits.
+pub(crate) fn check_removable(worktree: &WorktreeRecord) -> Result<String> {
+    let path = &worktree.path;
+    // Named in full, because the user's settings can hide untracked files.
+    let files = git(
+        path,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignored=traditional",
+        ],
+    )?;
+    if !files.is_empty() {
+        const SHOWN: usize = 5;
+        let mut listed: Vec<&str> = files
+            .lines()
+            .filter_map(|line| line.get(3..))
+            .take(SHOWN)
+            .collect();
+        let count = files.lines().count();
+        if count > SHOWN {
+            listed.push("…");
+        }
+        bail!(
+            "{} has files that are in no commit, which may include ignored ones: {}",
+            path.display(),
+            listed.join(", ")
+        );
     }
-    Ok(!git(&worktree.path, &["status", "--porcelain"])?.is_empty())
+
+    let head = git(path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if head != "HEAD" {
+        return Ok(head);
+    }
+    let kept_on = git(
+        path,
+        &[
+            "for-each-ref",
+            "--contains=HEAD",
+            "--count=1",
+            "--format=%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )?;
+    if kept_on.is_empty() {
+        bail!(
+            "{} has commits that are on no branch; create one there with `git switch -c <name>`",
+            path.display()
+        );
+    }
+    Ok(kept_on)
 }
 
-/// Removes a worktree and keeps its branch. Git refuses while the worktree has
-/// uncommitted or untracked files.
-pub(crate) fn remove(worktree: &WorktreeRecord) -> Result<()> {
+/// Removes a worktree without unsaved work, and keeps its branch. Returns what
+/// [`check_removable`] does.
+pub(crate) fn remove(worktree: &WorktreeRecord) -> Result<String> {
+    let kept_on = check_removable(worktree)?;
     let path = worktree.path.to_string_lossy();
     git(&worktree.repo, &["worktree", "remove", &path])?;
-    if let Some(parent) = worktree.path.parent() {
+    remove_empty_parent(&worktree.path);
+    Ok(kept_on)
+}
+
+fn remove_empty_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
         // Only succeeds for the last worktree in it.
         let _ = std::fs::remove_dir(parent);
     }
-    Ok(())
 }
 
 fn git(folder: &Path, args: &[&str]) -> Result<String> {
@@ -193,18 +263,71 @@ mod tests {
         assert!(taken.to_string().contains("already exists"), "{taken}");
 
         fs::write(plan.cwd.join("new.rs"), "").unwrap();
-        assert!(has_changes(&plan.record).unwrap());
         assert!(remove(&plan.record).is_err(), "unsaved work must stay");
         assert!(plan.cwd.join("new.rs").exists());
         fs::remove_file(plan.cwd.join("new.rs")).unwrap();
-        assert!(!has_changes(&plan.record).unwrap());
-        remove(&plan.record).unwrap();
+        assert_eq!(remove(&plan.record).unwrap(), "fix/login");
         assert!(!worktrees.exists());
 
         let again = super::plan(&repo, "fix/login").unwrap();
         assert!(again.branch_exists);
         create(&again).unwrap();
         assert!(again.cwd.is_dir());
+    }
+
+    #[test]
+    fn a_worktree_with_work_that_git_would_drop_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repository(dir.path());
+        fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        git(
+            &repo,
+            &["commit", "--quiet", "--no-gpg-sign", "-m", "ignore"],
+        )
+        .unwrap();
+        let plan = plan(&repo, "fix").unwrap();
+        create(&plan).unwrap();
+        let refusal = || remove(&plan.record).unwrap_err().to_string();
+
+        fs::write(plan.cwd.join(".env"), "KEY=1").unwrap();
+        assert!(refusal().contains(".env"), "{}", refusal());
+        fs::remove_file(plan.cwd.join(".env")).unwrap();
+
+        git(&repo, &["config", "status.showUntrackedFiles", "no"]).unwrap();
+        fs::write(plan.cwd.join("new.rs"), "").unwrap();
+        assert!(refusal().contains("new.rs"), "{}", refusal());
+
+        git(&plan.cwd, &["checkout", "--quiet", "--detach"]).unwrap();
+        git(&plan.cwd, &["add", "."]).unwrap();
+        git(
+            &plan.cwd,
+            &["commit", "--quiet", "--no-gpg-sign", "-m", "loose"],
+        )
+        .unwrap();
+        assert!(refusal().contains("on no branch"), "{}", refusal());
+        assert!(plan.cwd.join("new.rs").exists());
+
+        git(&plan.cwd, &["branch", "kept"]).unwrap();
+        assert_eq!(remove(&plan.record).unwrap(), "kept");
+    }
+
+    #[test]
+    fn a_failing_git_hook_leaves_nothing_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repository(dir.path());
+        let hook = repo.join(".git/hooks/post-checkout");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(&hook, "#!/bin/sh\ntouch made-by-hook\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..2 {
+            let plan = plan(&repo, "fix").unwrap();
+            assert!(!plan.branch_exists);
+            assert!(create(&plan).is_err());
+            assert!(!plan.record.path.exists());
+        }
     }
 
     #[test]

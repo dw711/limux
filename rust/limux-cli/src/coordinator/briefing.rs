@@ -63,7 +63,8 @@ pub(crate) fn coordinator(limux: &str) -> String {
          until no worker is running. A wait that times out is normal.\n\
          - \"needs input\" means that the agent asks something in its terminal, often a \
          permission or whether to trust the folder. Read the terminal, tell the user which \
-         worker is waiting and for what, and leave the answer to the user.\n\
+         worker is waiting and for what, and leave the answer to the user. Then call wait again: \
+         the worker goes on after the answer.\n\
          - Only Claude Code tells Limux when it asks something in the middle of its work. When \
          another agent works for long, read its terminal.\n\
          - \"idle\" means that the agent stopped without a report. Read its terminal, then \

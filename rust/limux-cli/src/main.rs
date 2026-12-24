@@ -378,7 +378,7 @@ Agent integrations:
       focus <worker>
       close <worker> [--force] [--remove-worktree]
           Closes the workspace. Files, worktree and branch stay, except that
-          --remove-worktree removes a worktree without unsaved changes.
+          --remove-worktree removes a worktree where everything is committed.
       report [--status done|blocked] [--worker <name>] <summary>
           What a worker runs when it stops."#;
 
@@ -1273,7 +1273,8 @@ fn agent_hook_notification(
         )),
         "SessionStart" | "session-start" | "SessionEnd" | "session-end" | "UserPromptSubmit"
         | "prompt-submit" | "PreInvocation" | "pre-invocation" | "PostInvocation"
-        | "post-invocation" | "PreToolUse" | "PostToolUse" | "SubagentStop" | "subagent-stop"
+        | "post-invocation" | "PreToolUse" | "PostToolUse" | "post-tool-use"
+        | "PermissionRequest" | "permission-request" | "SubagentStop" | "subagent-stop"
         | "Cleanup" | "cleanup" | "restore-exit" => None,
         other => Some((
             format!("{agent_label}: {other}"),
@@ -2209,7 +2210,6 @@ fn install_hook_target(agent: agent_hooks::AgentKind, osc: bool) -> Result<()> {
                 ("SessionStart", "session-start"),
                 ("UserPromptSubmit", "prompt-submit"),
                 ("Stop", "stop"),
-                ("StopFailure", "stop-failure"),
                 ("Notification", "notification"),
                 ("SessionEnd", "session-end"),
             ],

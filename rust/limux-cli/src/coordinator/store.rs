@@ -57,7 +57,7 @@ impl WorkerState {
         }
     }
 
-    /// Nothing more happens until the coordinator or the user does something.
+    /// There is something for the coordinator or the user to look at.
     pub(crate) fn is_settled(self) -> bool {
         !matches!(self, Self::Starting | Self::Working)
     }
@@ -138,6 +138,13 @@ pub(crate) struct Worker {
     /// The agent conversation whose hooks speak for this worker.
     #[serde(default)]
     pub(crate) session_id: Option<String>,
+    /// The agent process that `session_id` runs in. It differs from `process`
+    /// when that is a wrapper.
+    #[serde(default)]
+    pub(crate) agent_process: Option<ProcessId>,
+    /// The tool call that waits for a permission, if the agent told which.
+    #[serde(default)]
+    pub(crate) asks_about: Option<u64>,
     /// `wait` has already returned the current state.
     #[serde(default)]
     pub(crate) seen: bool,
@@ -155,6 +162,16 @@ impl Worker {
         self.state == WorkerState::Starting || self.is_running()
     }
 
+    /// Whether the worker goes on without the coordinator: it works, or waits for
+    /// the user's answer. No agent tells when the user has given that answer.
+    pub(crate) fn is_under_way(&self) -> bool {
+        match self.state {
+            WorkerState::Starting | WorkerState::Working => true,
+            WorkerState::NeedsInput => self.is_running(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn set_state(&mut self, state: WorkerState) {
         if self.state != state {
             self.state = state;
@@ -163,6 +180,9 @@ impl Worker {
         if state == WorkerState::Working {
             // What it said about its last turn is out of date.
             self.summary = None;
+        }
+        if state != WorkerState::NeedsInput {
+            self.asks_about = None;
         }
         self.updated_at = now_seconds();
     }
@@ -209,21 +229,22 @@ impl Worker {
     }
 
     /// Whether a hook of `session_id` speaks for this worker. An agent that the
-    /// worker itself runs has a session of its own, and must not.
-    fn owns_session(&self, session_id: Option<&str>, replaces_session: bool) -> bool {
+    /// worker itself runs has a session and a process of its own, and must not.
+    fn owns_hook(&self, hook: &WorkerHook<'_>) -> bool {
         self.session_id.is_none()
-            || self.session_id.as_deref() == session_id
-            || replaces_session
+            || self.session_id.as_deref() == hook.session_id
+            || (hook.replaces_session && self.agent_process == hook.process)
             || !self.is_running()
     }
 
     /// Applies an agent hook. Returns whether it was this worker's.
     pub(crate) fn apply_hook(&mut self, hook: &WorkerHook<'_>) -> bool {
-        if !self.owns_session(hook.session_id, hook.replaces_session) {
+        if !self.owns_hook(hook) {
             return false;
         }
         if let Some(session_id) = hook.session_id {
             self.session_id = Some(session_id.to_string());
+            self.agent_process = hook.process;
         }
         // Limux restores an agent as a new process.
         if !self.is_running() {
@@ -255,7 +276,25 @@ impl Worker {
             {
                 self.set_state(WorkerState::Working);
             }
-            HookEvent::TurnFailed => {
+            // A tool that ran was allowed. Others can finish while one waits.
+            HookEvent::ToolFinished(tool)
+                if self.state == WorkerState::NeedsInput
+                    && self.asks_about.is_none_or(|asked| asked == tool) =>
+            {
+                self.set_state(WorkerState::Working);
+            }
+            HookEvent::AsksPermission(tool)
+                if matches!(
+                    self.state,
+                    WorkerState::Starting | WorkerState::Working | WorkerState::NeedsInput
+                ) =>
+            {
+                self.set_state(WorkerState::NeedsInput);
+                self.asks_about = Some(tool);
+            }
+            HookEvent::TurnFailed
+                if !matches!(self.state, WorkerState::Done | WorkerState::Blocked) =>
+            {
                 self.set_state(WorkerState::Idle);
                 self.summary = Some(format!(
                     "the agent stopped with an error: {}",
@@ -264,6 +303,9 @@ impl Worker {
             }
             HookEvent::Invoked
             | HookEvent::TurnEnded
+            | HookEvent::TurnFailed
+            | HookEvent::AsksPermission(_)
+            | HookEvent::ToolFinished(_)
             | HookEvent::AsksUser
             | HookEvent::SessionStarted
             | HookEvent::Other => {}
@@ -282,6 +324,9 @@ pub(crate) enum HookEvent {
     /// The turn ended in an error, such as a usage limit.
     TurnFailed,
     AsksUser,
+    /// The agent shows a permission dialog for this tool call.
+    AsksPermission(u64),
+    ToolFinished(u64),
     Other,
 }
 
@@ -422,6 +467,8 @@ pub(crate) mod tests {
             process: ProcessId::of(std::process::id()),
             has_hooks: true,
             session_id: Some("main".to_string()),
+            agent_process: ProcessId::of(std::process::id()),
+            asks_about: None,
             seen: true,
             created_at: 100.0,
             updated_at: 100.0,
@@ -440,7 +487,9 @@ pub(crate) mod tests {
 
     #[test]
     fn hooks_follow_a_turn_and_keep_what_the_worker_reported() {
-        use HookEvent::{AsksUser, Invoked, PromptSubmitted, TurnEnded, TurnFailed};
+        use HookEvent::{
+            AsksPermission, AsksUser, Invoked, PromptSubmitted, ToolFinished, TurnEnded, TurnFailed,
+        };
         use WorkerState::{Blocked, Done, Idle, NeedsInput, Starting, Working};
         for (from, event, to) in [
             (Starting, PromptSubmitted, Working),
@@ -455,6 +504,14 @@ pub(crate) mod tests {
             (Idle, Invoked, Working),
             (Done, Invoked, Done),
             (Working, TurnFailed, Idle),
+            // A usage limit right after a report does not undo the work.
+            (Done, TurnFailed, Done),
+            (Blocked, TurnFailed, Blocked),
+            (Working, AsksPermission(1), NeedsInput),
+            (Done, AsksPermission(1), Done),
+            // The agent did not say what it asks about.
+            (NeedsInput, ToolFinished(1), Working),
+            (Done, ToolFinished(1), Done),
         ] {
             let mut worker = worker("api", from);
             assert!(worker.apply_hook(&hook(event, "main")));
@@ -469,13 +526,41 @@ pub(crate) mod tests {
         assert!(!worker.apply_hook(&hook(HookEvent::TurnEnded, "nested")));
         assert_eq!(worker.state, WorkerState::Working);
 
+        // Not even one that resumes a conversation, in a process of its own.
+        assert!(!worker.apply_hook(&WorkerHook {
+            replaces_session: true,
+            process: ProcessId::of(1),
+            ..hook(HookEvent::SessionStarted, "resumed")
+        }));
+        assert_eq!(worker.session_id.as_deref(), Some("main"));
+
         // `/clear` starts a new conversation in the same agent.
         assert!(worker.apply_hook(&WorkerHook {
             replaces_session: true,
+            process: worker.agent_process,
             ..hook(HookEvent::Other, "cleared")
         }));
         assert!(worker.apply_hook(&hook(HookEvent::TurnEnded, "cleared")));
         assert_eq!(worker.state, WorkerState::Idle);
+    }
+
+    #[test]
+    fn only_the_tool_that_was_asked_about_answers_the_question() {
+        let mut worker = worker("api", WorkerState::Working);
+        worker.apply_hook(&hook(HookEvent::AsksPermission(7), "main"));
+        worker.apply_hook(&hook(HookEvent::AsksUser, "main"));
+        worker.seen = true;
+        assert!(worker.is_under_way());
+        worker.apply_hook(&hook(HookEvent::ToolFinished(8), "main"));
+        assert_eq!(worker.state, WorkerState::NeedsInput);
+        assert!(worker.seen);
+        worker.apply_hook(&hook(HookEvent::ToolFinished(7), "main"));
+        assert_eq!(worker.state, WorkerState::Working);
+        assert_eq!(worker.asks_about, None);
+
+        worker.state = WorkerState::NeedsInput;
+        worker.process = None;
+        assert!(!worker.is_under_way());
     }
 
     #[test]
