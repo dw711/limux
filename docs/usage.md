@@ -11,6 +11,10 @@ A workspace is one project: a folder, a split layout, tabs, and a name.
 
 Limux saves workspaces, layouts, and tabs, and restores them the next time it starts. When you switch back to a workspace, you return to the pane you last used there, with its active tab.
 
+## Command palette
+
+`Ctrl+Shift+P` opens a searchable list of workspaces, tabs, and commands with their shortcuts. Type parts of a name in any order, move with the arrow keys, and press Enter. It lists only the commands that work in the focused tab. Escape closes it.
+
 ## Finding the terminal that needs you
 
 A notification marks the tab, the workspace row, and the top bar. `Ctrl+Alt+U` goes to the next unread terminal and `Ctrl+Alt+Shift+U` to the previous one. They work across workspaces and collapsed groups.

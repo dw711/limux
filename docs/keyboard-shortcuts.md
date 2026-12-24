@@ -70,6 +70,7 @@ Change shortcuts in **Settings > Keybindings**, or in `~/.config/limux/shortcuts
 
 | Shortcut | Action |
 |---|---|
+| `Ctrl+Shift+P` | Command palette: run a command, or go to a workspace or tab |
 | `F11` | Toggle fullscreen |
 | `Ctrl+Alt+N` | Open a new Limux instance |
 | `Ctrl+Alt+Q` | Quit Limux |

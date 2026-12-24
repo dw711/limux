@@ -140,6 +140,7 @@ These are the current supported config keys and defaults:
 | `next_unread_terminal` | `<Ctrl><Alt>u` |
 | `prev_unread_terminal` | `<Ctrl><Alt><Shift>u` |
 | `toggle_notifications` | `<Ctrl><Alt><Shift>i` |
+| `toggle_command_palette` | `<Ctrl><Shift>p` |
 | `open_browser_in_split` | `<Ctrl><Shift>l` |
 | `browser_focus_location` | `<Ctrl>l` |
 | `browser_back` | `<Ctrl>bracketleft` |

@@ -30,6 +30,7 @@ use crate::split_tree::{self, SplitTreeContainer};
 use crate::workspace_color::{self, WorkspaceColor};
 use crate::workspace_group::{Placement, RowRef, SidebarLayout};
 
+mod command_palette;
 mod gui_hooks;
 mod navigation_notifications;
 mod notification_panel;
@@ -1777,6 +1778,10 @@ const BASE_CSS: &str = r#"
     padding: 8px 8px 8px 14px;
     border-bottom: 1px solid alpha(@window_fg_color, 0.08);
 }
+.limux-palette-header {
+    padding: 10px;
+    border-bottom: 1px solid alpha(@window_fg_color, 0.08);
+}
 .limux-panel-list {
     background: transparent;
     padding: 6px;
@@ -2310,11 +2315,7 @@ pub fn build_window(app: &adw::Application) {
     {
         let state = state.clone();
         ssh_button.connect_clicked(move |_| {
-            let state = state.clone();
-            let parent = state.borrow().window.clone();
-            crate::ssh_dialog::show(&parent, move |target, persistence| {
-                connect_ssh_target(&state, target, persistence);
-            });
+            show_ssh_dialog(&state);
         });
     }
 
@@ -3217,7 +3218,19 @@ fn shortcut_match_from_key_press(
         })
 }
 
+fn show_ssh_dialog(state: &State) {
+    let state = state.clone();
+    let parent = state.borrow().window.clone();
+    crate::ssh_dialog::show(&parent, move |target, persistence| {
+        connect_ssh_target(&state, target, persistence);
+    });
+}
+
 fn dispatch_shortcut_command(state: &State, command: ShortcutCommand) -> bool {
+    if command == ShortcutCommand::ToggleCommandPalette {
+        command_palette::toggle(state);
+        return true;
+    }
     if command == ShortcutCommand::ToggleNotifications {
         notification_panel::toggle(state);
         return true;
@@ -3225,7 +3238,7 @@ fn dispatch_shortcut_command(state: &State, command: ShortcutCommand) -> bool {
     // Every other command is about what is under an open panel.
     overlay_panel::close_open_panel(state);
     match command {
-        ShortcutCommand::ToggleNotifications => true,
+        ShortcutCommand::ToggleNotifications | ShortcutCommand::ToggleCommandPalette => true,
         ShortcutCommand::NewWorkspace => {
             add_workspace_from_gui(state);
             true

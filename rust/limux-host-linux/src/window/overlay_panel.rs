@@ -12,6 +12,7 @@ const CARD_TOP_MARGIN: i32 = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PanelKind {
     Notifications,
+    CommandPalette,
 }
 
 struct OpenPanel {

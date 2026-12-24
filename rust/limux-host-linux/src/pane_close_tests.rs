@@ -2098,3 +2098,64 @@ fn notification_panel_opens_the_terminal_behind_a_notification() {
     pump_until(wait, || !pane::workspace_has_unread_tabs(&first_id));
     assert!(!pane::workspace_has_unread_tabs(&first_id));
 }
+
+// Commands act on the pane that had the focus before the palette opened, and
+// the palette reaches tabs of other workspaces.
+#[test]
+#[ignore = "requires a graphical display and Ghostty resources"]
+fn command_palette_runs_commands_on_the_pane_in_use() {
+    let wait = std::time::Duration::from_secs(10);
+    let (state, _temp) = held_tab_test_window("dev.limux.CommandPaletteTest");
+    let window = state.borrow().window.clone();
+    pump_until(wait, || window.is_active());
+    let (first_id, _) =
+        show_focused_workspace(&state, LayoutNodeState::Pane(PaneState::fallback(None)));
+    state
+        .borrow_mut()
+        .workspaces
+        .iter_mut()
+        .find(|ws| ws.id == first_id)
+        .unwrap()
+        .name = "deployment".to_string();
+    let (second_id, _) =
+        show_focused_workspace(&state, LayoutNodeState::Pane(PaneState::fallback(None)));
+    let host = state.borrow().panel_host.clone();
+    let kind = overlay_panel::PanelKind::CommandPalette;
+    let run = |query: &str| {
+        dispatch_shortcut_command(&state, ShortcutCommand::ToggleCommandPalette);
+        assert!(host.is_open(kind));
+        let mut focus = gtk::prelude::GtkWindowExt::focus(&window);
+        let entry = loop {
+            let widget = focus.expect("the palette entry has the focus");
+            if let Some(entry) = widget.downcast_ref::<gtk::SearchEntry>() {
+                break entry.clone();
+            }
+            focus = widget.parent();
+        };
+        entry.set_text(query);
+        entry.emit_activate();
+        assert!(!host.is_open(kind));
+    };
+    let pane_count = |id: &str| {
+        let s = state.borrow();
+        let workspace = s.workspaces.iter().find(|ws| ws.id == id).unwrap();
+        workspace.split_container.panes().len()
+    };
+
+    run("split right");
+    pump_until(wait, || pane_count(&second_id) == 2);
+    assert_eq!(pane_count(&second_id), 2);
+    assert_eq!(pane_count(&first_id), 1);
+
+    run("deploy");
+    let active_id = || state.borrow().active_workspace().unwrap().id.clone();
+    pump_until(wait, || active_id() == first_id);
+    assert_eq!(active_id(), first_id);
+
+    // Opened from the notifications panel, it replaces that panel.
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleNotifications);
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleCommandPalette);
+    assert!(host.is_open(kind));
+    dispatch_shortcut_command(&state, ShortcutCommand::ToggleCommandPalette);
+    assert!(!host.is_open(kind));
+}

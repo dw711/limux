@@ -50,6 +50,7 @@ pub enum ShortcutId {
     NextUnreadTerminal,
     PrevUnreadTerminal,
     ToggleNotifications,
+    ToggleCommandPalette,
     OpenBrowserInSplit,
     BrowserFocusLocation,
     BrowserBack,
@@ -106,6 +107,7 @@ pub enum ShortcutCommand {
     NextUnreadTerminal,
     PrevUnreadTerminal,
     ToggleNotifications,
+    ToggleCommandPalette,
     OpenBrowserInSplit,
     BrowserFocusLocation,
     BrowserBack,
@@ -409,7 +411,7 @@ struct ShortcutConfigFile {
     shortcuts: HashMap<String, serde_json::Value>,
 }
 
-const SHORTCUT_DEFINITIONS: [ShortcutDefinition; 53] = [
+const SHORTCUT_DEFINITIONS: [ShortcutDefinition; 54] = [
     ShortcutDefinition {
         id: ShortcutId::NewWorkspace,
         config_key: "new_workspace",
@@ -794,6 +796,18 @@ const SHORTCUT_DEFINITIONS: [ShortcutDefinition; 53] = [
         command: ShortcutCommand::ToggleNotifications,
         scope: ShortcutScope::Window,
         editable_capture_policy: EditableCapturePolicy::BypassInEditable,
+    },
+    ShortcutDefinition {
+        id: ShortcutId::ToggleCommandPalette,
+        config_key: "toggle_command_palette",
+        action_name: "win.toggle-command-palette",
+        default_accel: "<Ctrl><Shift>p",
+        label: "Command Palette",
+        registers_gtk_accel: false,
+        command: ShortcutCommand::ToggleCommandPalette,
+        scope: ShortcutScope::Window,
+        // Closes the palette while its own entry has the focus.
+        editable_capture_policy: EditableCapturePolicy::AlwaysCapture,
     },
     ShortcutDefinition {
         id: ShortcutId::OpenBrowserInSplit,
@@ -2187,7 +2201,7 @@ mod tests {
 
     #[test]
     fn definitions_cover_current_host_shortcuts() {
-        assert_eq!(definitions().len(), 53);
+        assert_eq!(definitions().len(), 54);
     }
 
     #[test]

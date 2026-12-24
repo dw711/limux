@@ -419,7 +419,7 @@ fn open_entry(state: &State, entry_id: u64) {
 }
 
 /// Clear the unread marks of every tab and workspace.
-fn mark_everything_read(state: &State) {
+pub(super) fn mark_everything_read(state: &State) {
     let workspaces: Vec<_> = {
         let mut app_state = state.borrow_mut();
         app_state
